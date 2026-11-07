@@ -630,7 +630,10 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
     // used to be lit exactly like one in the street. These six numbers are
     // how open the sky is along each axis at this point in the air; the
     // normal picks three of them and weights by how much it faces each.
-    float ambient = 0.35;
+    // The same 0.42 the static shader falls back to. A zombie and the floor
+    // under it have no business disagreeing about the light when neither has
+    // any bake to read.
+    float ambient = 0.42;
     float sunMask = 1.0;
     if (pass.probeOriginSpacing.w > 0.0) {
         float3 cell = (in.worldPos - pass.probeOriginSpacing.xyz)
@@ -647,8 +650,22 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
                 n.x >= 0.0 ? pos.r : neg.r,
                 n.y >= 0.0 ? pos.g : neg.g,
                 n.z >= 0.0 ? pos.b : neg.b);
-            ambient = mix(0.06, 0.42, dot(weight, openness));
-            sunMask = pos.a;
+            // Lifted from the lightmap's own 0.06..0.42. A lightmap texel is
+            // sampled on the surface it shades, five to the metre; a probe is
+            // one reading for a 2.5m cube of air, and a body 1.8m tall sits
+            // inside one or two of them. That coarseness only ever loses
+            // light -- the cell mixes the lit part of the street with the
+            // shadowed part and hands back the average -- so the range it
+            // feeds has to start and end higher to arrive at the same place.
+            // At the 0.81 openness the desert map reads at chest height this
+            // gives 0.43, which is what the street beside it gets.
+            ambient = mix(0.12, 0.50, dot(weight, openness));
+            // Same averaging, worse effect: sun visibility is the term that
+            // crushes, because it scales the whole diffuse contribution. A
+            // cell straddling a wall's shadow edge reports half-shadow for
+            // every point in it, including the ones standing in full sun. The
+            // floor keeps a body out of the dark the bake never meant.
+            sunMask = max(pos.a, 0.5);
         }
     }
     float3 lit = baseColor.rgb * (ambient + 0.65 * diffuseTerm * sunMask) + specularTerm * sunMask;
