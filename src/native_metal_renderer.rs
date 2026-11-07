@@ -543,11 +543,18 @@ vertex VertexOut skinned_vertex(uint vid [[vertex_id]],
     return out;
 }
 
-// Same fixed shininess/specular-strength constants as SPONZA_SHADER_SOURCE
-// — duplicated, not shared, since each shader source string in this file
-// compiles as its own independent Metal library.
-constant float kShininess = 48.0;
-constant float kSpecularStrength = 0.6;
+// The same constants as SPONZA_SHADER_SOURCE — duplicated, not shared,
+// since each shader source string in this file compiles as its own
+// independent Metal library.
+//
+// They were not the same. Sponza was tuned from 48/0.6 down to 90/0.35
+// because a wide and bright highlight was burying texture detail; this
+// copy kept the old pair, and the comment here went on claiming they
+// matched. On a dark albedo 0.6 is a white streak rather than a glint,
+// which is what made a zombie's jeans and the player's own arms read as
+// wet plastic. Change one of these and change the other.
+constant float kShininess = 90.0;
+constant float kSpecularStrength = 0.35;
 
 // Same shadow-sampling helper as SPONZA_SHADER_SOURCE — duplicated, not
 // shared, since each shader source string in this file compiles as its
