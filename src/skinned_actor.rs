@@ -42,4 +42,10 @@ pub struct SkinnedActorDraw {
     pub bounds_centre: [f32; 3],
     pub bounds_radius: f32,
     pub viewmodel: bool,
+    /// Where rounds went into this body, in the mesh's own bind space:
+    /// xyz the point, w how far the blood reaches. Bind space rather than
+    /// world so they follow the animation without being re-derived, and
+    /// rather than a texture because four of the seven zombie characters
+    /// have overlapping UVs. Capped at `MAX_WOUNDS` when uploaded.
+    pub wounds: Vec<[f32; 4]>,
 }

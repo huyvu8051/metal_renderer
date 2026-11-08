@@ -240,6 +240,8 @@ pub struct SkinnedRenderState {
     /// of the weapon layer while a [`ScopeWindow`] is up, so the circle cuts
     /// them rather than a threshold taking them away whole.
     pub viewmodel: bool,
+    /// See [`SkinnedActorDraw::wounds`](crate::skinned_actor::SkinnedActorDraw).
+    pub wounds: Vec<[f32; 4]>,
 }
 
 impl Default for CameraSnapshot {

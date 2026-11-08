@@ -507,9 +507,27 @@ struct PassUniforms {
     float4 probeDims;
 };
 
+// Wounds a body can carry at once. Oldest is overwritten, so a zombie worth
+// shooting twelve times stops gaining new marks rather than growing a buffer.
+constant uint kMaxWounds = 12;
+// Tiles of grain per metre of bind space. Seven puts a tile across about a
+// hand's width, which is the scale blood breaks up at.
+constant float kWoundGrainScale = 7.0;
+// How far the grain is allowed to move a wound's boundary, as a fraction of
+// its radius. Too little and the edge is still a circle; too much and the
+// wound stops being round at all.
+constant float kWoundTear = 0.55;
+
 struct MeshUniforms {
     float4x4 modelMatrix;
     float4 baseColorFactor;
+    // xyz where the round went in, in the mesh's own bind space; w how far
+    // the blood reaches from it. Only float4 here, deliberately: see
+    // SPONZA_SHADER_SOURCE's MeshUniforms for the byte-offset bug a lone
+    // float3 caused.
+    float4 wounds[12];
+    // x = how many of the above are real.
+    float4 woundInfo;
 };
 
 struct VertexOut {
@@ -517,6 +535,13 @@ struct VertexOut {
     float3 worldPos;
     float3 normal;
     float2 uv;
+    // Where this vertex sits before any bone moved it. Wounds are recorded
+    // in this space, which is why they follow the animation for nothing:
+    // the pose changes, the bind pose does not.
+    float3 bindPos;
+    // The same, for the normal. Only the grain uses it, to weigh the three
+    // planes it samples the noise on.
+    float3 bindNormal;
 };
 
 vertex VertexOut skinned_vertex(uint vid [[vertex_id]],
@@ -540,6 +565,8 @@ vertex VertexOut skinned_vertex(uint vid [[vertex_id]],
     out.worldPos = worldPos4.xyz;
     out.normal = (mesh.modelMatrix * float4(skinnedNormal, 0.0)).xyz;
     out.uv = float2(v.uv);
+    out.bindPos = float3(v.position);
+    out.bindNormal = normalize(float3(v.normal));
     return out;
 }
 
@@ -582,7 +609,8 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
                                   depth2d<float> pointShadowMap [[texture(2)]],
                                   texture3d<float> probesPositive [[texture(3)]],
                                   texture3d<float> probesNegative [[texture(4)]],
-                                  sampler probeSampler [[sampler(2)]]) {
+                                  sampler probeSampler [[sampler(2)]],
+                                  texture2d<float> woundNoise [[texture(5)]]) {
     // Root cause of an earlier version of this struct (kept for the next
     // person who hits this class of bug) found via a 3-step device/
     // Simulator console+shader bisection: (1) raw texColor sample alone →
@@ -630,6 +658,51 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
 
     float4 texColor = baseColorTexture.sample(texSampler, in.uv);
     float4 baseColor = texColor * mesh.baseColorFactor;
+
+    // Where the rounds went in. This is a decal's job done without a decal:
+    // a body cannot take a projected one -- the depth buffer knows where a
+    // chest is this frame, not which bone a mark belongs to -- and painting
+    // into a texture, which is what the shipped games do, wants UVs that do
+    // not overlap, which four of these seven characters do not have. Bind
+    // space needs neither. It costs one varying and this loop.
+    //
+    // A sphere, so it wraps a thin limb and marks the far side too. At the
+    // radii a round makes that reads as blood having run round a wrist,
+    // which is not the wrong picture.
+    uint woundCount = min(uint(mesh.woundInfo.x), kMaxWounds);
+    float wet = 0.0;
+    if (woundCount > 0) {
+        // One grain reading per fragment, shared by every wound. Sampled on
+        // all three planes of bind space and weighed by the bind normal,
+        // because there is no UV to sample along: four of the seven zombie
+        // characters have overlapping UVs, which is what ruled out painting
+        // into a texture in the first place. Three samples, not three per
+        // wound -- the grain belongs to the surface, not to the hit.
+        float3 axis = abs(normalize(in.bindNormal));
+        axis /= max(axis.x + axis.y + axis.z, 1e-4);
+        float3 p = in.bindPos * kWoundGrainScale;
+        float grain = woundNoise.sample(texSampler, p.yz).r * axis.x
+                    + woundNoise.sample(texSampler, p.xz).r * axis.y
+                    + woundNoise.sample(texSampler, p.xy).r * axis.z;
+
+        for (uint i = 0; i < woundCount; ++i) {
+            float4 wound = mesh.wounds[i];
+            float d = distance(in.bindPos, wound.xyz) / max(wound.w, 1e-4);
+            // The grain moves the boundary in and out rather than fading the
+            // whole disc, so the edge comes apart into streaks and islands
+            // instead of being an airbrushed circle. A squared falloff put
+            // most of the radius under 10% opacity, which is why a 16cm
+            // wound read as a 5cm smudge.
+            float torn = d + (grain - 0.5) * kWoundTear;
+            wet = max(wet, smoothstep(1.0, 0.25, torn));
+        }
+        if (wet > 0.0) {
+            // Mottled rather than flat: the same grain again, so the pool is
+            // not one colour.
+            float3 blood = mix(float3(0.14, 0.006, 0.005), float3(0.34, 0.020, 0.014), grain);
+            baseColor.rgb = mix(baseColor.rgb, blood, wet * 0.95);
+        }
+    }
 
     // The light this thing is standing in, read out of the probe grid.
     //
@@ -1059,11 +1132,16 @@ struct SkinnedPassUniforms {
 }
 
 /// Mirrors MeshUniforms in SKINNED_SHADER_SOURCE.
+/// Mirrors `kMaxWounds` in SKINNED_SHADER_SOURCE. Change one, change both.
+pub const MAX_WOUNDS: usize = 12;
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct SkinnedMeshUniforms {
     pub model_matrix: [[f32; 4]; 4],
     pub base_color_factor: [f32; 4],
+    pub wounds: [[f32; 4]; MAX_WOUNDS],
+    pub wound_info: [f32; 4],
 }
 
 pub struct NativeMetalRenderer {
@@ -1104,6 +1182,10 @@ pub struct NativeMetalRenderer {
     sponza_pipeline_no_shadows_flat_normal: Option<RenderPipelineState>,
     sponza_pipeline_no_shadows_flat_normal_no_msaa: Option<RenderPipelineState>,
     sponza_sampler: metal::SamplerState,
+    /// A tiling grain the skinned shader tears wound edges on. Generated
+    /// here rather than shipped: it is noise, and a file would be one more
+    /// thing to keep beside the binary for no gain.
+    wound_noise: metal::Texture,
 
     shadow_map: metal::Texture,
 
@@ -1970,6 +2052,57 @@ fn release_draw_assets(
 impl NativeMetalRenderer {
     /// Hands over the map's baked lightmap. RGBA8 bytes, R ambient occlusion
     /// and G sun visibility, square and `size` on a side.
+    /// Tiling value noise, three octaves, for tearing a wound's edge.
+    ///
+    /// Tileable because it is sampled on all three planes of bind space at
+    /// once and has to meet itself: the lattice wraps on its own period, so
+    /// there is no seam to find.
+    fn build_wound_noise(device: &Device) -> metal::Texture {
+        const SIZE: usize = 128;
+        let hash = |x: i32, y: i32| -> f32 {
+            let mut h = (x as u32).wrapping_mul(0x27D4_EB2D) ^ (y as u32).wrapping_mul(0x1656_67B1);
+            h ^= h >> 15;
+            h = h.wrapping_mul(0x2C1B_3C6D);
+            h ^= h >> 12;
+            (h & 0xFFFF) as f32 / 65535.0
+        };
+        let octave = |u: f32, v: f32, period: i32| -> f32 {
+            let (fx, fy) = (u * period as f32, v * period as f32);
+            let (x0, y0) = (fx.floor() as i32, fy.floor() as i32);
+            let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+            // Smoothstepped, or the lattice reads as a grid of diamonds.
+            let (sx, sy) = (tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty));
+            let at = |x: i32, y: i32| hash(x.rem_euclid(period), y.rem_euclid(period));
+            let top = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * sx;
+            let bottom = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * sx;
+            top + (bottom - top) * sy
+        };
+        let mut data = vec![0u8; SIZE * SIZE];
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let (u, v) = (x as f32 / SIZE as f32, y as f32 / SIZE as f32);
+                let n = octave(u, v, 4) * 0.55 + octave(u, v, 9) * 0.30 + octave(u, v, 19) * 0.15;
+                data[y * SIZE + x] = (n.clamp(0.0, 1.0) * 255.0) as u8;
+            }
+        }
+        let descriptor = metal::TextureDescriptor::new();
+        descriptor.set_width(SIZE as u64);
+        descriptor.set_height(SIZE as u64);
+        descriptor.set_pixel_format(MTLPixelFormat::R8Unorm);
+        descriptor.set_usage(metal::MTLTextureUsage::ShaderRead);
+        let texture = device.new_texture(&descriptor);
+        texture.replace_region(
+            metal::MTLRegion {
+                origin: metal::MTLOrigin { x: 0, y: 0, z: 0 },
+                size: metal::MTLSize { width: SIZE as u64, height: SIZE as u64, depth: 1 },
+            },
+            0,
+            data.as_ptr() as *const _,
+            SIZE as u64,
+        );
+        texture
+    }
+
     pub fn set_lightmap(&mut self, rgba: &[u8], size: u32) {
         let descriptor = metal::TextureDescriptor::new();
         descriptor.set_width(size as u64);
@@ -2456,6 +2589,7 @@ impl NativeMetalRenderer {
         let font_atlas_texture = build_font_atlas(&device);
         let joint_ring = JointRing::new(&device, 1 << 20);
 
+        let wound_noise = Self::build_wound_noise(&device);
         Self {
             device,
             layer,
@@ -2471,6 +2605,7 @@ impl NativeMetalRenderer {
             sponza_pipeline_no_shadows_flat_normal,
             sponza_pipeline_no_shadows_flat_normal_no_msaa,
             sponza_sampler,
+            wound_noise,
             shadow_map,
             shadow_map_point,
             shadow_pipeline_sponza,
@@ -2873,6 +3008,7 @@ impl NativeMetalRenderer {
         {
             encoder.set_fragment_texture(3, Some(positive));
             encoder.set_fragment_texture(4, Some(negative));
+            encoder.set_fragment_texture(5, Some(&self.wound_noise));
             encoder.set_fragment_sampler_state(2, Some(sampler));
         }
 
@@ -2916,9 +3052,14 @@ impl NativeMetalRenderer {
 
 
             for mesh in &model.meshes {
+                let mut wounds = [[0.0f32; 4]; MAX_WOUNDS];
+                let count = actor.wounds.len().min(MAX_WOUNDS);
+                wounds[..count].copy_from_slice(&actor.wounds[..count]);
                 let skinned_mesh_uniforms = SkinnedMeshUniforms {
                     model_matrix,
                     base_color_factor: mesh.base_color_factor,
+                    wounds,
+                    wound_info: [count as f32, 0.0, 0.0, 0.0],
                 };
                 encoder.set_vertex_buffer(0, Some(&mesh.vertex_buffer), 0);
                 encoder.set_vertex_buffer(2, Some(joint_buffer), joint_offset);
@@ -3549,6 +3690,7 @@ impl NativeMetalRenderer {
                     bounds_centre: actor.bounds_centre,
                     bounds_radius: actor.bounds_radius,
                     viewmodel: actor.viewmodel,
+                    wounds: actor.wounds,
                 }
             }));
         }
