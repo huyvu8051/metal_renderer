@@ -820,6 +820,13 @@ struct SkinnedVertex {
     packed_float2 uv;
     ushort4 joints;
     packed_float4 weights;
+    // Unused here -- this pass only needs position -- but MUST stay present,
+    // for the reason SponzaVertex above spells out: buffer(0) is the same
+    // buffer the colour pass reads, and this struct's own size is the stride
+    // Metal uses to index verts[vid]. Leaving it off read every vertex after
+    // the first from sixteen bytes short of where it was written, which drew
+    // the whole character as one shadow spread across the map.
+    packed_float4 tangent;
 };
 
 struct SkinnedShadowUniforms {
