@@ -520,6 +520,19 @@ constant float kWoundGrainScale = 7.0;
 // its radius. Too little and the edge is still a circle; too much and the
 // wound stops being round at all.
 constant float kWoundTear = 0.55;
+// How much of a wound counts as the cavity rather than what ran out of it.
+// The hole is read from this being near-black, not from any geometry.
+constant float kWoundCore = 0.45;
+constant float kWoundCoreDarkness = 0.22;
+// Blood is wet and the cloth around it is not, and that difference is most
+// of what says "wound" rather than "stain": a tighter, brighter highlight
+// only where the blood is.
+constant float kWoundShininess = 190.0;
+constant float kWoundSpecular = 0.85;
+// The crater, as a height field: the bloodied area lifts a little, the
+// cavity sinks. Depth is in world metres, against the surface gradient.
+constant float kWoundRim = 0.30;
+constant float kWoundDepth = 0.022;
 
 struct MeshUniforms {
     float4x4 modelMatrix;
@@ -638,6 +651,48 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
     // each field's offset lands on the same byte in both Rust's repr(C)
     // layout and MSL's (see LightUniform's own doc comment) instead of
     // re-deriving this by trial and error again.
+    // Where the rounds went in. This is a decal's job done without a decal:
+    // a body cannot take a projected one -- the depth buffer knows where a
+    // chest is this frame, not which bone a mark belongs to -- and painting
+    // into a texture, which is what the shipped games do, wants UVs that do
+    // not overlap, which four of these seven characters do not have. Bind
+    // space needs neither. It costs one varying and this loop.
+    //
+    // Worked out before the normal is, because two things downstream want
+    // it: the crater bends the normal, and the gloss rides on how wet a
+    // fragment is.
+    //
+    // A sphere, so it wraps a thin limb and marks the far side too. At the
+    // radii a round makes that reads as blood having run round a wrist,
+    // which is not the wrong picture.
+    uint woundCount = min(uint(mesh.woundInfo.x), kMaxWounds);
+    float wet = 0.0;
+    float core = 0.0;
+    float grain = 0.0;
+    if (woundCount > 0) {
+        // One grain reading per fragment, shared by every wound. Sampled on
+        // all three planes of bind space and weighed by the bind normal,
+        // because there is no UV to sample along. Three samples, not three
+        // per wound -- the grain belongs to the surface, not to the hit.
+        float3 axis = abs(normalize(in.bindNormal));
+        axis /= max(axis.x + axis.y + axis.z, 1e-4);
+        float3 p = in.bindPos * kWoundGrainScale;
+        grain = woundNoise.sample(texSampler, p.yz).r * axis.x
+              + woundNoise.sample(texSampler, p.xz).r * axis.y
+              + woundNoise.sample(texSampler, p.xy).r * axis.z;
+
+        for (uint i = 0; i < woundCount; ++i) {
+            float4 wound = mesh.wounds[i];
+            float d = distance(in.bindPos, wound.xyz) / max(wound.w, 1e-4);
+            // The grain moves the boundary in and out rather than fading the
+            // whole disc, so the edge comes apart into streaks and islands
+            // instead of being an airbrushed circle.
+            float torn = d + (grain - 0.5) * kWoundTear;
+            wet = max(wet, smoothstep(1.0, 0.25, torn));
+            core = max(core, smoothstep(kWoundCore, 0.0, torn));
+        }
+    }
+
     // The characters have been shipping normal maps all along -- two of the
     // four textures in every zombie glb -- and nothing read them: this path
     // had no tangent, so a skinned mesh was lit off its vertex normals and
@@ -650,6 +705,22 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
     float3x3 TBN = float3x3(tangent, bitangent, geometricNormal);
     float3 sampledNormal = normalTexture.sample(texSampler, in.uv).xyz * 2.0 - 1.0;
     float3 normal = normalize(TBN * sampledNormal);
+
+    // A crater, from the wound field itself rather than from a second
+    // texture: the bloodied area lifts a little and the cavity sinks, and
+    // the gradient of that height across the screen is which way the surface
+    // would tilt if it were real. Unparametrised bump mapping, so it needs
+    // no tangent of its own and no UV; the derivatives run unconditionally
+    // because `dfdx` inside non-uniform control flow is undefined, and they
+    // come out zero on a fragment with no wound near it anyway.
+    float relief = wet * kWoundRim - core;
+    float3 dpdx = dfdx(in.worldPos);
+    float3 dpdy = dfdy(in.worldPos);
+    float3 across = cross(dpdy, normal);
+    float3 along = cross(normal, dpdx);
+    float det = dot(dpdx, across);
+    float3 slope = sign(det) * (dfdx(relief) * across + dfdy(relief) * along);
+    normal = normalize(max(abs(det), 1e-8) * normal - kWoundDepth * slope);
     float3 viewDir = normalize(float3(pass.cameraPos) - in.worldPos);
     // Normalized host-side in LightUniform::from_snapshots.
     float3 toSun = -float3(pass.sunDir);
@@ -661,8 +732,12 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
     float sunShadow = sample_shadow(pass.lightViewProjection, in.worldPos, shadowMap, shadowSampler);
     float pointShadowFactor = sample_shadow(pass.pointLightViewProjection, in.worldPos, pointShadowMap, shadowSampler);
 
+    // Blood takes a tighter, brighter highlight than the cloth it is on.
+    // Where `wet` is zero this is exactly the old pair.
+    float shininess = mix(kShininess, kWoundShininess, wet);
+
     float sunDiffuse = max(dot(normal, toSun), 0.0) * sunShadow;
-    float sunSpecular = sunDiffuse > 0.0 ? pow(max(dot(normal, normalize(toSun + viewDir)), 0.0), kShininess) * sunShadow : 0.0;
+    float sunSpecular = sunDiffuse > 0.0 ? pow(max(dot(normal, normalize(toSun + viewDir)), 0.0), shininess) * sunShadow : 0.0;
 
     float3 toLight = float3(pass.lightPos) - in.worldPos;
     float dist = length(toLight);
@@ -670,60 +745,27 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
     atten *= atten;
     float3 pointDir = toLight / max(dist, 0.0001);
     float pointDiffuse = max(dot(normal, pointDir), 0.0) * atten * pointShadowFactor;
-    float pointSpecular = pointDiffuse > 0.0 ? pow(max(dot(normal, normalize(pointDir + viewDir)), 0.0), kShininess) * atten * pointShadowFactor : 0.0;
+    float pointSpecular = pointDiffuse > 0.0 ? pow(max(dot(normal, normalize(pointDir + viewDir)), 0.0), shininess) * atten * pointShadowFactor : 0.0;
 
     // See SPONZA_SHADER_SOURCE's matching block for why specular is kept
     // separate from baseColor's multiply instead of folded into the same
     // term (that crushed it to near-invisible on dark surfaces).
     float3 diffuseTerm = clamp(pass.sunColor.rgb * sunDiffuse + pass.lightColor.rgb * pointDiffuse, 0.0, 1.0);
-    float3 specularTerm = (pass.sunColor.rgb * sunSpecular + pass.lightColor.rgb * pointSpecular) * kSpecularStrength;
+    float3 specularTerm = (pass.sunColor.rgb * sunSpecular + pass.lightColor.rgb * pointSpecular)
+                        * mix(kSpecularStrength, kWoundSpecular, wet);
 
     float4 texColor = baseColorTexture.sample(texSampler, in.uv);
     float4 baseColor = texColor * mesh.baseColorFactor;
 
-    // Where the rounds went in. This is a decal's job done without a decal:
-    // a body cannot take a projected one -- the depth buffer knows where a
-    // chest is this frame, not which bone a mark belongs to -- and painting
-    // into a texture, which is what the shipped games do, wants UVs that do
-    // not overlap, which four of these seven characters do not have. Bind
-    // space needs neither. It costs one varying and this loop.
-    //
-    // A sphere, so it wraps a thin limb and marks the far side too. At the
-    // radii a round makes that reads as blood having run round a wrist,
-    // which is not the wrong picture.
-    uint woundCount = min(uint(mesh.woundInfo.x), kMaxWounds);
-    float wet = 0.0;
-    if (woundCount > 0) {
-        // One grain reading per fragment, shared by every wound. Sampled on
-        // all three planes of bind space and weighed by the bind normal,
-        // because there is no UV to sample along: four of the seven zombie
-        // characters have overlapping UVs, which is what ruled out painting
-        // into a texture in the first place. Three samples, not three per
-        // wound -- the grain belongs to the surface, not to the hit.
-        float3 axis = abs(normalize(in.bindNormal));
-        axis /= max(axis.x + axis.y + axis.z, 1e-4);
-        float3 p = in.bindPos * kWoundGrainScale;
-        float grain = woundNoise.sample(texSampler, p.yz).r * axis.x
-                    + woundNoise.sample(texSampler, p.xz).r * axis.y
-                    + woundNoise.sample(texSampler, p.xy).r * axis.z;
-
-        for (uint i = 0; i < woundCount; ++i) {
-            float4 wound = mesh.wounds[i];
-            float d = distance(in.bindPos, wound.xyz) / max(wound.w, 1e-4);
-            // The grain moves the boundary in and out rather than fading the
-            // whole disc, so the edge comes apart into streaks and islands
-            // instead of being an airbrushed circle. A squared falloff put
-            // most of the radius under 10% opacity, which is why a 16cm
-            // wound read as a 5cm smudge.
-            float torn = d + (grain - 0.5) * kWoundTear;
-            wet = max(wet, smoothstep(1.0, 0.25, torn));
-        }
-        if (wet > 0.0) {
-            // Mottled rather than flat: the same grain again, so the pool is
-            // not one colour.
-            float3 blood = mix(float3(0.14, 0.006, 0.005), float3(0.34, 0.020, 0.014), grain);
-            baseColor.rgb = mix(baseColor.rgb, blood, wet * 0.95);
-        }
+    if (wet > 0.0) {
+        // Mottled rather than flat: the same grain again, so the pool is not
+        // one colour.
+        float3 blood = mix(float3(0.14, 0.006, 0.005), float3(0.34, 0.020, 0.014), grain);
+        baseColor.rgb = mix(baseColor.rgb, blood, wet * 0.95);
+        // And the cavity. A hole reads as a hole because it is dark, not
+        // because anything about it is modelled -- this is the half of the
+        // picture the torn edge alone was missing.
+        baseColor.rgb *= mix(1.0, kWoundCoreDarkness, core);
     }
 
     // The light this thing is standing in, read out of the probe grid.
