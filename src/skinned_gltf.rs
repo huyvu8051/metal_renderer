@@ -52,6 +52,85 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
+/// Per-vertex tangents from the UV gradient, for a mesh that shipped none.
+///
+/// One tangent per triangle, accumulated at its three corners and normalised
+/// at the end, so a vertex shared by several faces gets the average rather
+/// than whichever face happened to be last. Gram-Schmidt against the normal
+/// afterwards keeps the basis orthogonal; handedness comes from whether the
+/// bitangent the UVs imply agrees with the one the cross product gives.
+fn derive_tangents(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+) -> Vec<[f32; 4]> {
+    let mut tan = vec![[0.0f32; 3]; positions.len()];
+    let mut bitan = vec![[0.0f32; 3]; positions.len()];
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+            continue;
+        }
+        let (p0, p1, p2) = (positions[i0], positions[i1], positions[i2]);
+        let (w0, w1, w2) = (uvs[i0], uvs[i1], uvs[i2]);
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let (du1, dv1) = (w1[0] - w0[0], w1[1] - w0[1]);
+        let (du2, dv2) = (w2[0] - w0[0], w2[1] - w0[1]);
+        let det = du1 * dv2 - du2 * dv1;
+        // A degenerate UV triangle says nothing about direction; skipping it
+        // leaves the corners to whatever their other faces contribute.
+        if det.abs() < 1e-12 {
+            continue;
+        }
+        let r = 1.0 / det;
+        let t = [
+            (e1[0] * dv2 - e2[0] * dv1) * r,
+            (e1[1] * dv2 - e2[1] * dv1) * r,
+            (e1[2] * dv2 - e2[2] * dv1) * r,
+        ];
+        let b = [
+            (e2[0] * du1 - e1[0] * du2) * r,
+            (e2[1] * du1 - e1[1] * du2) * r,
+            (e2[2] * du1 - e1[2] * du2) * r,
+        ];
+        for &i in &[i0, i1, i2] {
+            for k in 0..3 {
+                tan[i][k] += t[k];
+                bitan[i][k] += b[k];
+            }
+        }
+    }
+
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    (0..positions.len())
+        .map(|i| {
+            let n = normals[i];
+            let t = tan[i];
+            let projected = [
+                t[0] - n[0] * dot(n, t),
+                t[1] - n[1] * dot(n, t),
+                t[2] - n[2] * dot(n, t),
+            ];
+            let length = dot(projected, projected).sqrt();
+            if length < 1e-8 {
+                // Nothing usable: any vector across the normal will do, and
+                // a flat normal map reads the same whichever one it is.
+                let fallback = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+                let t = cross(n, fallback);
+                return [t[0], t[1], t[2], 1.0];
+            }
+            let t = [projected[0] / length, projected[1] / length, projected[2] / length];
+            let handedness = if dot(cross(n, t), bitan[i]) < 0.0 { -1.0 } else { 1.0 };
+            [t[0], t[1], t[2], handedness]
+        })
+        .collect()
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct SkinnedVertex {
@@ -60,6 +139,9 @@ pub struct SkinnedVertex {
     pub uv: [f32; 2],
     pub joints: [u16; 4],
     pub weights: [f32; 4],
+    /// xyz the tangent, w the handedness of the bitangent. Appended, so
+    /// every offset before it still lines up with the shader's own Vertex.
+    pub tangent: [f32; 4],
 }
 
 pub struct SkinnedMesh {
@@ -67,6 +149,9 @@ pub struct SkinnedMesh {
     pub index_buffer: metal::Buffer,
     pub index_count: usize,
     pub base_color_texture: Option<metal::Texture>,
+    /// The one the characters have been shipping all along and nothing read.
+    /// `None` falls back to the renderer's flat 1x1 in the draw.
+    pub normal_texture: Option<metal::Texture>,
     pub base_color_factor: [f32; 4],
 }
 
@@ -316,6 +401,17 @@ pub fn load_skinned_gltf(device: &Device, path: &std::path::Path) -> Option<Skin
                 continue;
             }
 
+            // Mixamo does not always export tangents, and a normal map
+            // without them is a texture read that goes nowhere: the sampled
+            // vector is in tangent space and there is no basis to take it
+            // out of. Derived from the UV gradient across each triangle and
+            // accumulated per vertex when the file has none, which is the
+            // same construction glTF's own exporters use.
+            let tangents: Vec<[f32; 4]> = match reader.read_tangents() {
+                Some(it) => it.collect(),
+                None => derive_tangents(&positions, &normals, &uvs, &indices),
+            };
+
             let vertices: Vec<SkinnedVertex> = (0..positions.len())
                 .map(|i| SkinnedVertex {
                     position: positions[i],
@@ -323,6 +419,7 @@ pub fn load_skinned_gltf(device: &Device, path: &std::path::Path) -> Option<Skin
                     uv: uvs[i],
                     joints: joints[i],
                     weights: weights[i],
+                    tangent: tangents.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]),
                 })
                 .collect();
 
@@ -341,12 +438,17 @@ pub fn load_skinned_gltf(device: &Device, path: &std::path::Path) -> Option<Skin
 
             let base_color_texture =
                 pbr.base_color_texture().and_then(|info| textures.get(info.texture().source().index()).cloned().flatten());
+            let normal_texture = primitive
+                .material()
+                .normal_texture()
+                .and_then(|info| textures.get(info.texture().source().index()).cloned().flatten());
 
             meshes.push(SkinnedMesh {
                 vertex_buffer,
                 index_buffer,
                 index_count: indices.len(),
                 base_color_texture,
+                normal_texture,
                 base_color_factor: pbr.base_color_factor(),
             });
         }

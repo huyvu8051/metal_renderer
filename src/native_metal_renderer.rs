@@ -482,6 +482,9 @@ struct Vertex {
     packed_float2 uv;
     ushort4 joints;
     packed_float4 weights;
+    // xyz the tangent, w the bitangent's handedness. Appended so every
+    // offset above it still matches SkinnedVertex (skinned_gltf.rs).
+    packed_float4 tangent;
 };
 
 // Split for the same reason as SPONZA_SHADER_SOURCE's: only modelMatrix and
@@ -542,6 +545,8 @@ struct VertexOut {
     // The same, for the normal. Only the grain uses it, to weigh the three
     // planes it samples the noise on.
     float3 bindNormal;
+    // World-space tangent, with the handedness kept in w.
+    float4 tangent;
 };
 
 vertex VertexOut skinned_vertex(uint vid [[vertex_id]],
@@ -567,6 +572,11 @@ vertex VertexOut skinned_vertex(uint vid [[vertex_id]],
     out.uv = float2(v.uv);
     out.bindPos = float3(v.position);
     out.bindNormal = normalize(float3(v.normal));
+    // Through the same skin as the normal: a tangent frame that does not
+    // follow the bones leaves the normal map fixed to the bind pose, so a
+    // turning arm lights as though it were still in a T-pose.
+    float3 skinnedTangent = (skin * float4(float3(v.tangent.xyz), 0.0)).xyz;
+    out.tangent = float4((mesh.modelMatrix * float4(skinnedTangent, 0.0)).xyz, v.tangent.w);
     return out;
 }
 
@@ -610,7 +620,8 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
                                   texture3d<float> probesPositive [[texture(3)]],
                                   texture3d<float> probesNegative [[texture(4)]],
                                   sampler probeSampler [[sampler(2)]],
-                                  texture2d<float> woundNoise [[texture(5)]]) {
+                                  texture2d<float> woundNoise [[texture(5)]],
+                                  texture2d<float> normalTexture [[texture(6)]]) {
     // Root cause of an earlier version of this struct (kept for the next
     // person who hits this class of bug) found via a 3-step device/
     // Simulator console+shader bisection: (1) raw texColor sample alone →
@@ -627,7 +638,18 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
     // each field's offset lands on the same byte in both Rust's repr(C)
     // layout and MSL's (see LightUniform's own doc comment) instead of
     // re-deriving this by trial and error again.
-    float3 normal = normalize(in.normal);
+    // The characters have been shipping normal maps all along -- two of the
+    // four textures in every zombie glb -- and nothing read them: this path
+    // had no tangent, so a skinned mesh was lit off its vertex normals and
+    // every face of it came out flat. The map gets them now, the same way
+    // SPONZA_SHADER_SOURCE does, and normalTexture is always bound to
+    // something so the maths runs without a branch.
+    float3 geometricNormal = normalize(in.normal);
+    float3 tangent = normalize(in.tangent.xyz - geometricNormal * dot(in.tangent.xyz, geometricNormal));
+    float3 bitangent = cross(geometricNormal, tangent) * in.tangent.w;
+    float3x3 TBN = float3x3(tangent, bitangent, geometricNormal);
+    float3 sampledNormal = normalTexture.sample(texSampler, in.uv).xyz * 2.0 - 1.0;
+    float3 normal = normalize(TBN * sampledNormal);
     float3 viewDir = normalize(float3(pass.cameraPos) - in.worldPos);
     // Normalized host-side in LightUniform::from_snapshots.
     float3 toSun = -float3(pass.sunDir);
@@ -3075,6 +3097,11 @@ impl NativeMetalRenderer {
                 );
                 let texture = mesh.base_color_texture.as_ref().unwrap_or(&self.white_texture);
                 encoder.set_fragment_texture(0, Some(texture));
+                // Always bound to something, so the tangent-space maths in
+                // the shader runs without a branch: the flat 1x1 reads as
+                // "straight up", which leaves the vertex normal alone.
+                let normal_map = mesh.normal_texture.as_ref().unwrap_or(&self.flat_normal_texture);
+                encoder.set_fragment_texture(6, Some(normal_map));
                 encoder.draw_indexed_primitives(
                     MTLPrimitiveType::Triangle,
                     mesh.index_count as u64,
