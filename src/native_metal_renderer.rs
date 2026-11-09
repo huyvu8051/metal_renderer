@@ -1201,6 +1201,10 @@ pub struct NativeMetalRenderer {
     sponza_pipeline_no_msaa: Option<RenderPipelineState>,
     sponza_blend_pipeline: Option<RenderPipelineState>,
     sponza_blend_pipeline_no_msaa: Option<RenderPipelineState>,
+    /// The blended variant for the few transparent meshes that do carry a
+    /// normal map -- blood marks, and nothing else so far.
+    sponza_blend_pipeline_normal: Option<RenderPipelineState>,
+    sponza_blend_pipeline_normal_no_msaa: Option<RenderPipelineState>,
     sponza_pipeline_no_shadows: Option<RenderPipelineState>,
     sponza_pipeline_no_shadows_no_msaa: Option<RenderPipelineState>,
     /// Same shader with FEATURE_NORMAL_MAP off, for meshes that carry no
@@ -2343,6 +2347,15 @@ impl NativeMetalRenderer {
         };
         let (sponza_blend_pipeline, sponza_blend_pipeline_no_msaa) =
             build_scene_pipelines(blend_features.defines(), true);
+        // Shadows and specular stay off; only normal mapping comes back, and
+        // only for the blended meshes that bind a normal map. A blood mark is
+        // a film on a surface, and without a normal its rim cannot catch the
+        // light -- which is the whole of what separates a mark from a sticker.
+        let (sponza_blend_pipeline_normal, sponza_blend_pipeline_normal_no_msaa) =
+            build_scene_pipelines(
+                ShaderFeatures { normal_map: true, ..blend_features }.defines(),
+                true,
+            );
 
         let sampler_descriptor = metal::SamplerDescriptor::new();
         sampler_descriptor.set_min_filter(metal::MTLSamplerMinMagFilter::Linear);
@@ -2617,6 +2630,8 @@ impl NativeMetalRenderer {
             sponza_pipeline_no_msaa,
             sponza_blend_pipeline,
             sponza_blend_pipeline_no_msaa,
+            sponza_blend_pipeline_normal,
+            sponza_blend_pipeline_normal_no_msaa,
             sponza_pipeline_no_shadows,
             sponza_pipeline_no_shadows_no_msaa,
             sponza_pipeline_flat_normal,
@@ -2880,6 +2895,12 @@ impl NativeMetalRenderer {
         } else {
             self.sponza_blend_pipeline_no_msaa.as_ref()
         };
+        let sponza_blend_pipeline_normal = if msaa_enabled {
+            self.sponza_blend_pipeline_normal.as_ref()
+        } else {
+            self.sponza_blend_pipeline_normal_no_msaa.as_ref()
+        }
+        .or(sponza_blend_pipeline);
         let skinned_pipeline = if msaa_enabled { self.skinned_pipeline.as_ref() } else { self.skinned_pipeline_no_msaa.as_ref() };
         encoder.set_fragment_texture(1, Some(&self.shadow_map));
         encoder.set_fragment_sampler_state(1, Some(&self.shadow_sampler));
@@ -3143,10 +3164,24 @@ impl NativeMetalRenderer {
             blended.sort_by(|a, b| dist_sq(b).total_cmp(&dist_sq(a)));
             if !blended.is_empty() {
                 encoder.set_depth_stencil_state(&self.blend_depth_state);
-                encoder.set_render_pipeline_state(sponza_blend_pipeline.unwrap_or(sponza_pipeline.unwrap()));
                 bind_sponza_pass_state();
                 forget_bound_textures();
+                // Per mesh rather than once for the loop: these are sorted
+                // back to front for correctness and cannot be regrouped, so
+                // the pipeline follows the order rather than the order
+                // following the pipeline. There are few enough of them that
+                // the switches do not matter.
+                let mut bound_blend_pipeline = std::ptr::null();
                 for m in blended {
+                    let wanted = if m.normal_texture.is_some() {
+                        sponza_blend_pipeline_normal.unwrap_or(sponza_pipeline.unwrap())
+                    } else {
+                        sponza_blend_pipeline.unwrap_or(sponza_pipeline.unwrap())
+                    };
+                    if !std::ptr::eq(bound_blend_pipeline, wanted as *const _) {
+                        encoder.set_render_pipeline_state(wanted);
+                        bound_blend_pipeline = wanted as *const _;
+                    }
                     draw_static_mesh(m);
                 }
 
