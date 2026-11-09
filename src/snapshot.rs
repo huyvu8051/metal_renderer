@@ -48,6 +48,12 @@ pub struct ExtractedMesh {
     pub base_color: [f32; 4],
 
     pub emissive: [f32; 4],
+    /// Straight off the glTF material. This renderer had one fixed shininess
+    /// for everything in the world, so concrete, steel and glass all caught
+    /// the light the same way -- and the numbers to tell them apart were
+    /// already sitting in the file, unread.
+    pub metallic: f32,
+    pub roughness: f32,
     pub texture: Option<ExtractedTexture>,
 
     pub tangents: Vec<[f32; 4]>,

@@ -325,6 +325,8 @@ pub fn extract_one_mesh(
             material.emissive.blue,
             material.emissive.alpha,
         ],
+        metallic: material.metallic,
+        roughness: material.perceptual_roughness,
         texture,
         tangents,
         normal_texture,

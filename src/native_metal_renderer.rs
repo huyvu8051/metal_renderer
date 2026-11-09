@@ -243,6 +243,10 @@ struct PassUniforms {
 struct MeshUniforms {
     float4 baseColorFactor;
     float4 emissive;
+    // x metallic, y roughness. Must match SponzaMeshUniforms field for
+    // field: Metal lays this out from this declaration, not from the Rust
+    // one, so a field missing here reads every matrix behind it short.
+    float4 material;
     float4x4 modelMatrix;
     float4x4 normalMatrix;
 };
@@ -306,6 +310,12 @@ constant float kShininess = 90.0;
 // this also came down (0.6 -> 0.35): a wide AND bright highlight is what
 // was burying the gun's texture detail, not just the width alone.
 constant float kSpecularStrength = 0.35;
+// What a metal keeps of its diffuse, and what its highlight is worth against
+// a dielectric's. Neither is physical -- a metal has no diffuse and a far
+// stronger reflection -- they are what stands in for a reflection probe that
+// does not exist.
+constant float kMetalDiffuse = 0.45;
+constant float kMetalSpecular = 1.6;
 
 // Reads `shadowMap` (already-normalized-to-texture-space `lightViewProjection`)
 // at `worldPos`, returning 1.0 (fully lit) .. 0.0 (fully shadowed) via
@@ -418,9 +428,19 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
     float sunShadow = 1.0;
 #endif
 
+    // Blinn-Phong has no notion of roughness, so one is derived from it --
+    // the Beckmann equivalence 2/a^4 - 2, clamped either side. a=1 is a wide
+    // weak sheen, a=0.15 about 3950, which is a tight highlight on polished
+    // steel. kShininess stays as the fallback for anything the host sends
+    // with no material of its own.
+    float a = clamp(mesh.material.y, 0.06, 1.0);
+    float a2 = a * a;
+    float shininess = a >= 1.0 ? kShininess : clamp(2.0 / (a2 * a2) - 2.0, 4.0, 2048.0);
+    float metallic = clamp(mesh.material.x, 0.0, 1.0);
+
     float sunDiffuse = max(dot(normal, toSun), 0.0) * sunShadow;
 #if FEATURE_SPECULAR
-    float sunSpecular = sunDiffuse > 0.0 ? pow(max(dot(normal, normalize(toSun + viewDir)), 0.0), kShininess) * sunShadow : 0.0;
+    float sunSpecular = sunDiffuse > 0.0 ? pow(max(dot(normal, normalize(toSun + viewDir)), 0.0), shininess) * sunShadow : 0.0;
 #else
     float sunSpecular = 0.0;
 #endif
@@ -445,7 +465,7 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
         float3 pointDir = toLight / max(dist, 0.0001);
         pointDiffuse = max(dot(normal, pointDir), 0.0) * atten * pointShadowFactor;
 #if FEATURE_SPECULAR
-        pointSpecular = pointDiffuse > 0.0 ? pow(max(dot(normal, normalize(pointDir + viewDir)), 0.0), kShininess) * atten * pointShadowFactor : 0.0;
+        pointSpecular = pointDiffuse > 0.0 ? pow(max(dot(normal, normalize(pointDir + viewDir)), 0.0), shininess) * atten * pointShadowFactor : 0.0;
 #endif
     }
 #else
@@ -462,10 +482,11 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
     // metal) even though the math upstream was already computing it
     // correctly — this was the actual bug, not a missing specular term.
     float3 diffuseTerm = clamp(pass.sunColor.rgb * sunDiffuse + pass.lightColor.rgb * pointDiffuse, 0.0, 1.0);
-    float3 specularTerm = (pass.sunColor.rgb * sunSpecular + pass.lightColor.rgb * pointSpecular) * kSpecularStrength;
+    float3 specularTerm = (pass.sunColor.rgb * sunSpecular + pass.lightColor.rgb * pointSpecular);
 
     float4 texColor = baseColorTexture.sample(texSampler, in.uv);
     float4 baseColor = texColor * mesh.baseColorFactor;
+
 
     // The 0.35 this replaces was the whole of indirect light: a corner and an
     // open wall were handed the same fill. R is baked ambient occlusion, G is
@@ -484,7 +505,19 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
         ambient = mix(0.06, 0.42, baked.r);
         sunMask = baked.g;
     }
-    float3 lit = baseColor.rgb * (ambient + 0.65 * diffuseTerm * sunMask) + specularTerm * sunMask;
+    // A real metal has no diffuse at all, but there is no reflection probe
+    // here for it to mirror instead -- taking it away entirely turned three of
+    // the garage's largest materials black. The ambient half stands in for the
+    // environment it cannot see.
+    // A metal tints its highlight with its own colour and a dielectric
+    // reflects white. The strength rises with metallic too, or the only thing
+    // marking metal out is the width of the highlight. Written here rather
+    // than beside the terms above because it needs baseColor, which the
+    // texture fetch below the lighting has not read yet up there.
+    specularTerm *= mix(float3(kSpecularStrength), baseColor.rgb * kMetalSpecular, metallic);
+    float3 diffuseAlbedo = baseColor.rgb * mix(1.0, kMetalDiffuse, metallic);
+
+    float3 lit = diffuseAlbedo * (ambient + 0.65 * diffuseTerm * sunMask) + specularTerm * sunMask;
     // Additive — no real Bloom pass exists in this renderer (see
     // ExtractedMesh::emissive's own doc comment for why these values are
     // authored well above 1.0), but adding the raw emissive term straight
@@ -492,8 +525,7 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
     // as bright/glowing instead of flat, matching bevy_render's own
     // emissive-is-additive-to-lit-color behavior minus the actual bloom
     // blur/threshold pass.
-    lit += mesh.emissive.rgb;
-    return float4(lit, baseColor.a);
+    lit += mesh.emissive.rgb;    return float4(lit, baseColor.a);
 #endif
 }
 "#;
@@ -522,6 +554,10 @@ pub struct SponzaPassUniforms {
 pub struct SponzaMeshUniforms {
     pub base_color_factor: [f32; 4],
     pub emissive: [f32; 4],
+    /// metallic, roughness, and two spare. A float4 rather than two floats
+    /// so the 16-byte alignment of the matrices behind it does not move --
+    /// MSL lays this struct out from its own copy of the declaration.
+    pub material: [f32; 4],
     pub model_matrix: [[f32; 4]; 4],
     pub normal_matrix: [[f32; 4]; 4],
 }
@@ -811,6 +847,7 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
     float4 texColor = baseColorTexture.sample(texSampler, in.uv);
     float4 baseColor = texColor * mesh.baseColorFactor;
 
+
     if (wet > 0.0) {
         // Mottled rather than flat: the same grain again, so the pool is not
         // one colour.
@@ -866,8 +903,8 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
             sunMask = max(pos.a, 0.5);
         }
     }
-    float3 lit = baseColor.rgb * (ambient + 0.65 * diffuseTerm * sunMask) + specularTerm * sunMask;
-    return float4(lit, baseColor.a);
+
+    float3 lit = baseColor.rgb * (ambient + 0.65 * diffuseTerm * sunMask) + specularTerm * sunMask;    return float4(lit, baseColor.a);
 }
 "#;
 
@@ -2002,6 +2039,8 @@ struct RealGameMeshDraw {
     unique_vertices: usize,
     pub base_color_factor: [f32; 4],
     pub emissive: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
     texture: Option<metal::Texture>,
     normal_texture: Option<metal::Texture>,
     /// Which assets this slot holds, so leaving the list can decrement the
@@ -3012,6 +3051,7 @@ impl NativeMetalRenderer {
             let mesh_uniforms = SponzaMeshUniforms {
                 base_color_factor: m.base_color_factor,
                 emissive: m.emissive,
+                material: [m.metallic, m.roughness, 0.0, 0.0],
                 model_matrix: m.model_matrix,
                 normal_matrix: normal_matrix_for(m.model_matrix),
             };
@@ -3980,6 +4020,8 @@ impl NativeMetalRenderer {
                 unique_vertices,
                 base_color_factor: mesh.base_color,
                 emissive: mesh.emissive,
+                metallic: mesh.metallic,
+                roughness: mesh.roughness,
                 texture: mesh.texture.as_ref().and_then(|t| self.real_game_textures.get(&t.id).cloned()),
                 normal_texture: mesh
                     .normal_texture
