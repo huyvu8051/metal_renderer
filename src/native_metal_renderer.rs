@@ -139,6 +139,14 @@ impl LightUniform {
 /// It is a dial with a documented zero.
 const POINT_LIGHT_REFERENCE_LUMENS: f32 = 100_000.0;
 
+/// `LIGHT_LOG=1`: print the point light as the shader receives it, every
+/// frame one exists. A muzzle flash lives three frames, so this is quiet
+/// unless the trigger is held.
+fn light_logging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LIGHT_LOG").is_ok())
+}
+
 const FALLBACK_LIGHT: LightUniform = LightUniform {
     position: [400.0, 800.0, 400.0],
     range: 0.0,
@@ -3958,6 +3966,26 @@ impl NativeMetalRenderer {
                 if snapshot.light_quality > 0 { 1.0 } else { 0.0 },
                 snapshot.point_light_quality.min(5) as f32 / 5.0,
             );
+            // LIGHT_LOG=1 prints the point light as the shader will see it,
+            // for the handful of frames a muzzle flash exists. Arithmetic on
+            // paper said the flash should blow out a wall two metres away and
+            // the eye said otherwise, and nothing in between was readable.
+            if light_logging() {
+                if let Some(l) = snapshot.light.as_ref() {
+                    let u = &self.real_game_light;
+                    let at = |d: f32| {
+                        let a = (1.0 - d / u.range.max(1e-4)).clamp(0.0, 1.0);
+                        a * a
+                    };
+                    println!(
+                        "[light] pos [{:.2} {:.2} {:.2}] range {:.1} lumens {:.0}                          -> colour [{:.2} {:.2} {:.2}]  atten 1m {:.2} 2m {:.2} 5m {:.2}",
+                        l.position[0], l.position[1], l.position[2],
+                        u.range, l.intensity,
+                        u.color[0], u.color[1], u.color[2],
+                        at(1.0), at(2.0), at(5.0),
+                    );
+                }
+            }
             // A shadow pass is worth running only for a light that is really
             // there, really casts, and is really visible. Quality 0 multiplies
             // the point light's colour by zero, so its shadow would fall from
