@@ -25,6 +25,9 @@ pub struct ShaderFeatures {
     /// the flat-normal variants carry it, so a mesh that has a real map pays
     /// nothing for this.
     pub detail_normal: bool,
+    /// Multiply albedo and light in linear and encode on the way out, rather
+    /// than multiplying sRGB-encoded values together.
+    pub linear_light: bool,
     pub specular: bool,
     pub point_light: bool,
     /// Replace the fragment shader with a constant, to measure the floor.
@@ -37,6 +40,7 @@ impl Default for ShaderFeatures {
             shadows: true,
             normal_map: true,
             detail_normal: false,
+            linear_light: true,
             specular: true,
             point_light: true,
             flat: false,
@@ -47,10 +51,11 @@ impl Default for ShaderFeatures {
 impl ShaderFeatures {
     pub fn defines(&self) -> String {
         format!(
-            "#define FEATURE_SHADOWS {}\n#define FEATURE_NORMAL_MAP {}\n#define FEATURE_DETAIL_NORMAL {}\n#define FEATURE_SPECULAR {}\n#define FEATURE_POINT_LIGHT {}\n#define FEATURE_FLAT {}\n",
+            "#define FEATURE_SHADOWS {}\n#define FEATURE_NORMAL_MAP {}\n#define FEATURE_DETAIL_NORMAL {}\n#define FEATURE_LINEAR_LIGHT {}\n#define FEATURE_SPECULAR {}\n#define FEATURE_POINT_LIGHT {}\n#define FEATURE_FLAT {}\n",
             self.shadows as u8,
             self.normal_map as u8,
             self.detail_normal as u8,
+            self.linear_light as u8,
             self.specular as u8,
             self.point_light as u8,
             self.flat as u8
@@ -486,6 +491,27 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
 
     float4 texColor = baseColorTexture.sample(texSampler, in.uv);
     float4 baseColor = texColor * mesh.baseColorFactor;
+#if FEATURE_LINEAR_LIGHT
+    // Into linear, and back out at the end.
+    //
+    // Everything here used to multiply sRGB-encoded bytes together: the
+    // texture arrives as RGBA8Unorm, which is linear as far as the sampler
+    // is concerned, so a texel written at 0.5 for mid-grey was being read as
+    // 0.5 of the light rather than the 0.21 it stands for. The whole of the
+    // Half-Life-era look is in that one mistake -- mid-tones come out dark
+    // and flat, and nothing clips, which is why no tonemap curve helps.
+    // Measured on two frames of this map: 0% of pixels at white, 16-64% at
+    // black.
+    //
+    // Squared rather than pow(2.2), and sqrt rather than pow(1/2.2): one
+    // multiply and one sqrt against two transcendentals, for a curve within
+    // a couple of percent of the real one over the range that matters.
+    //
+    // The light colours are left alone. They are tints, near white, and
+    // already linear in the sense that matters -- what was wrong was the
+    // albedo.
+    baseColor.rgb *= baseColor.rgb;
+#endif
 
 
     // The 0.35 this replaces was the whole of indirect light: a corner and an
@@ -517,7 +543,26 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
     specularTerm *= mix(float3(kSpecularStrength), baseColor.rgb * kMetalSpecular, metallic);
     float3 diffuseAlbedo = baseColor.rgb * mix(1.0, kMetalDiffuse, metallic);
 
+#if FEATURE_LINEAR_LIGHT
+    // Each term squared where it stands, rather than the sum squared at the
+    // end. Squaring the sum would reproduce the old picture exactly; squaring
+    // the terms keeps each one's own look when it dominates and differs only
+    // where two of them overlap -- which is the whole of what moving to
+    // linear buys, and all it is allowed to change.
+    //
+    // The first attempt squared only the albedo, so sqrt lifted the ambient
+    // range 0.06..0.42 to 0.245..0.648 -- four times at the dark end. That
+    // read as the shadows going away, which is not an improvement and was
+    // not the point.
+    float ambientLin = ambient * ambient;
+    float3 diffuseLin = 0.65 * diffuseTerm * sunMask;
+    diffuseLin *= diffuseLin;
+    float3 specularLin = specularTerm * sunMask;
+    specularLin *= specularLin;
+    float3 lit = diffuseAlbedo * (ambientLin + diffuseLin) + specularLin;
+#else
     float3 lit = diffuseAlbedo * (ambient + 0.65 * diffuseTerm * sunMask) + specularTerm * sunMask;
+#endif
     // Additive — no real Bloom pass exists in this renderer (see
     // ExtractedMesh::emissive's own doc comment for why these values are
     // authored well above 1.0), but adding the raw emissive term straight
@@ -525,7 +570,11 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
     // as bright/glowing instead of flat, matching bevy_render's own
     // emissive-is-additive-to-lit-color behavior minus the actual bloom
     // blur/threshold pass.
-    lit += mesh.emissive.rgb;    return float4(lit, baseColor.a);
+    lit += mesh.emissive.rgb;
+#if FEATURE_LINEAR_LIGHT
+    lit = sqrt(max(lit, 0.0));
+#endif
+    return float4(lit, baseColor.a);
 #endif
 }
 "#;
@@ -846,6 +895,12 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
 
     float4 texColor = baseColorTexture.sample(texSampler, in.uv);
     float4 baseColor = texColor * mesh.baseColorFactor;
+#if FEATURE_LINEAR_LIGHT
+    // See SPONZA_SHADER_SOURCE's matching block. Here it goes in before the
+    // wound colours, so the blood mixes against a linear albedo rather than
+    // an encoded one.
+    baseColor.rgb *= baseColor.rgb;
+#endif
 
 
     if (wet > 0.0) {
@@ -904,7 +959,30 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
         }
     }
 
-    float3 lit = baseColor.rgb * (ambient + 0.65 * diffuseTerm * sunMask) + specularTerm * sunMask;    return float4(lit, baseColor.a);
+#if FEATURE_LINEAR_LIGHT
+    // Each term squared where it stands, rather than the sum squared at the
+    // end. Squaring the sum would reproduce the old picture exactly; squaring
+    // the terms keeps each one's own look when it dominates and differs only
+    // where two of them overlap -- which is the whole of what moving to
+    // linear buys, and all it is allowed to change.
+    //
+    // The first attempt squared only the albedo, so sqrt lifted the ambient
+    // range 0.06..0.42 to 0.245..0.648 -- four times at the dark end. That
+    // read as the shadows going away, which is not an improvement and was
+    // not the point.
+    float ambientLin = ambient * ambient;
+    float3 diffuseLin = 0.65 * diffuseTerm * sunMask;
+    diffuseLin *= diffuseLin;
+    float3 specularLin = specularTerm * sunMask;
+    specularLin *= specularLin;
+    float3 lit = baseColor.rgb * (ambientLin + diffuseLin) + specularLin;
+#else
+    float3 lit = baseColor.rgb * (ambient + 0.65 * diffuseTerm * sunMask) + specularTerm * sunMask;
+#endif
+#if FEATURE_LINEAR_LIGHT
+    lit = sqrt(max(lit, 0.0));
+#endif
+    return float4(lit, baseColor.a);
 }
 "#;
 
@@ -2410,6 +2488,12 @@ impl NativeMetalRenderer {
             }
         };
 
+        // NO_LINEAR_LIGHT=1 puts the whole thing back in gamma space, which is
+        // how the change gets judged: the same frame, both ways.
+        let features = ShaderFeatures {
+            linear_light: features.linear_light && std::env::var("NO_LINEAR_LIGHT").is_err(),
+            ..features
+        };
         let (sponza_pipeline, sponza_pipeline_no_msaa) = build_scene_pipelines(features.defines(), false);
         // With shadows off the passes that fill the shadow maps are skipped, so
         // sampling them would read stale depth. This variant does not sample
@@ -2439,6 +2523,7 @@ impl NativeMetalRenderer {
             shadows: false,
             normal_map: false,
             detail_normal: false,
+            linear_light: features.linear_light,
             specular: false,
             point_light: features.point_light,
             flat: features.flat,
