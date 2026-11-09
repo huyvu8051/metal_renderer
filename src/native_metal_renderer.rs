@@ -21,6 +21,10 @@ use super::snapshot::{ExtractedMesh, LightSnapshot, RenderSnapshot, SunSnapshot}
 pub struct ShaderFeatures {
     pub shadows: bool,
     pub normal_map: bool,
+    /// A procedural bump for surfaces with no normal map of their own. Only
+    /// the flat-normal variants carry it, so a mesh that has a real map pays
+    /// nothing for this.
+    pub detail_normal: bool,
     pub specular: bool,
     pub point_light: bool,
     /// Replace the fragment shader with a constant, to measure the floor.
@@ -29,15 +33,27 @@ pub struct ShaderFeatures {
 
 impl Default for ShaderFeatures {
     fn default() -> Self {
-        Self { shadows: true, normal_map: true, specular: true, point_light: true, flat: false }
+        Self {
+            shadows: true,
+            normal_map: true,
+            detail_normal: false,
+            specular: true,
+            point_light: true,
+            flat: false,
+        }
     }
 }
 
 impl ShaderFeatures {
     pub fn defines(&self) -> String {
         format!(
-            "#define FEATURE_SHADOWS {}\n#define FEATURE_NORMAL_MAP {}\n#define FEATURE_SPECULAR {}\n#define FEATURE_POINT_LIGHT {}\n#define FEATURE_FLAT {}\n",
-            self.shadows as u8, self.normal_map as u8, self.specular as u8, self.point_light as u8, self.flat as u8
+            "#define FEATURE_SHADOWS {}\n#define FEATURE_NORMAL_MAP {}\n#define FEATURE_DETAIL_NORMAL {}\n#define FEATURE_SPECULAR {}\n#define FEATURE_POINT_LIGHT {}\n#define FEATURE_FLAT {}\n",
+            self.shadows as u8,
+            self.normal_map as u8,
+            self.detail_normal as u8,
+            self.specular as u8,
+            self.point_light as u8,
+            self.flat as u8
         )
     }
 }
@@ -269,6 +285,12 @@ vertex VertexOut sponza_vertex(uint vid [[vertex_id]],
     return out;
 }
 
+// How many noise tiles a metre of surface covers, and how far the bump
+// tilts the normal. One tile is 128 texels, so 0.5 puts the grain at about
+// two metres -- coarse enough to read as cast concrete rather than sandpaper.
+constant float kDetailScale = 0.5;
+constant float kDetailDepth = 0.015;
+
 // Shininess exponent for the Blinn-Phong specular term — one fixed value
 // for every material (this renderer has no per-material roughness/
 // metallic map to drive it from, unlike bevy_render's real PBR path).
@@ -316,7 +338,12 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
                                  sampler shadowSampler [[sampler(1)]],
                                  depth2d<float> pointShadowMap [[texture(2)]],
                                  texture2d<float> normalTexture [[texture(3)]],
-                                 texture2d<float> lightmap [[texture(4)]]) {
+                                 texture2d<float> lightmap [[texture(4)]],
+                                 // Always bound, like normalTexture above, so
+                                 // the slot is defined for every variant of
+                                 // this shader rather than only the one that
+                                 // reads it.
+                                 texture2d<float> detailTexture [[texture(5)]]) {
 #if FEATURE_FLAT
     return float4(0.6, 0.6, 0.6, 1.0);
 #else
@@ -338,6 +365,33 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
     float3x3 TBN = float3x3(tangent, bitangent, geometricNormal);
     float3 sampledNormal = normalTexture.sample(texSampler, in.uv).xyz * 2.0 - 1.0;
     float3 normal = normalize(TBN * sampledNormal);
+#elif FEATURE_DETAIL_NORMAL
+    // Surfaces carrying no normal map of their own. Four of this map's
+    // materials have no texture at all and between them cover most of what is
+    // on screen, so there is nothing to derive a height from -- it comes from
+    // one tiling noise sampled on the three world planes and blended by the
+    // normal. That needs no UV, which is as well: of those four, one is
+    // mapped 0..1 per face, one onto a slice of an atlas, and only one has
+    // UVs a tiling map could have used.
+    //
+    // The same unparametrised bump the wounds use, and for the same reason --
+    // the gradient of the height across the screen is which way the surface
+    // would tilt. The derivatives run unconditionally because `dfdx` inside
+    // non-uniform control flow is undefined.
+    float3 detailPos = in.worldPos * kDetailScale;
+    float3 planar = abs(geometricNormal);
+    planar /= (planar.x + planar.y + planar.z);
+    float relief =
+        detailTexture.sample(texSampler, detailPos.yz).r * planar.x +
+        detailTexture.sample(texSampler, detailPos.xz).r * planar.y +
+        detailTexture.sample(texSampler, detailPos.xy).r * planar.z;
+    float3 dpdx = dfdx(in.worldPos);
+    float3 dpdy = dfdy(in.worldPos);
+    float3 across = cross(dpdy, geometricNormal);
+    float3 along = cross(geometricNormal, dpdx);
+    float det = dot(dpdx, across);
+    float3 slope = sign(det) * (dfdx(relief) * across + dfdy(relief) * along);
+    float3 normal = normalize(max(abs(det), 1e-8) * geometricNormal - kDetailDepth * slope);
 #else
     float3 normal = geometricNormal;
 #endif
@@ -2327,10 +2381,14 @@ impl NativeMetalRenderer {
         // desert_city ships no normal maps at all, so without these every one
         // of its pixels sampled the 1x1 flat fallback and ran the whole
         // tangent-space reconstruction to arrive back at the geometric normal.
-        let flat_normal = ShaderFeatures { normal_map: false, ..features };
+        // NO_DETAIL_NORMAL=1 builds these without it, which is how the
+        // per-pixel cost of the bump is measured: the same meshes, the same
+        // pipeline split, one term fewer.
+        let detail = std::env::var("NO_DETAIL_NORMAL").is_err();
+        let flat_normal = ShaderFeatures { normal_map: false, detail_normal: detail, ..features };
         let (sponza_pipeline_flat_normal, sponza_pipeline_flat_normal_no_msaa) =
             build_scene_pipelines(flat_normal.defines(), false);
-        let flat_normal_unlit = ShaderFeatures { shadows: false, normal_map: false, ..features };
+        let flat_normal_unlit = ShaderFeatures { shadows: false, ..flat_normal };
         let (sponza_pipeline_no_shadows_flat_normal, sponza_pipeline_no_shadows_flat_normal_no_msaa) =
             build_scene_pipelines(flat_normal_unlit.defines(), false);
         // Transparent surfaces are drawn last, over geometry that is already
@@ -2341,6 +2399,7 @@ impl NativeMetalRenderer {
         let blend_features = ShaderFeatures {
             shadows: false,
             normal_map: false,
+            detail_normal: false,
             specular: false,
             point_light: features.point_light,
             flat: features.flat,
@@ -2935,6 +2994,7 @@ impl NativeMetalRenderer {
             );
             encoder.set_fragment_sampler_state(0, Some(&self.sponza_sampler));
             encoder.set_fragment_texture(4, Some(self.lightmap.as_deref().unwrap_or(&self.white_texture)));
+            encoder.set_fragment_texture(5, Some(&self.wound_noise));
         };
 
         // The most repeated encoder calls in the pass, against a map whose
