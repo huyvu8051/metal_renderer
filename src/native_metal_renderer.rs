@@ -821,53 +821,18 @@ const SHADOW_SHADER_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-struct SponzaVertex {
-    packed_float3 position;
-    packed_short4 normal;
-    packed_float2 uv;
-    // Unused here (this pass only needs position) but MUST stay present —
-    // this struct's buffer(0) is the exact same GltfVertex-laid-out buffer
-    // builds one buffer per mesh, shared by both the shadow and main
-    // passes — see draw_shadow_casters/draw_scene). Metal computes this
-    // struct's own stride from ITS OWN size to index verts[vid], so
-    // dropping this field would silently read every vertex 16 bytes short
-    // — position/normal/uv would land right, but every vertex AFTER the
-    // first would already be reading from the wrong offset.
-    packed_short4 tangent;
-    // Mirrors GltfVertex, which grew a lightmap uv. Unused in this pass but
-    // the stride has to match or every vertex after the first is read short.
-    packed_ushort2 uv2;
-};
-
-struct SponzaShadowUniforms {
-    float4x4 lightViewProjection;
-    // Same role as SPONZA_SHADER_SOURCE's own Uniforms::modelMatrix —
-    // identity for CPU-baked-to-world-space meshes (walls/gun), the real
-    // per-instance transform for cars (cached LOCAL-space vertex buffer).
-    // SkinnedShadowUniforms above already has this exact field for the
-    // same reason (zombies' shadow pass).
-    float4x4 modelMatrix;
-};
-
-vertex float4 shadow_vertex_sponza(uint vid [[vertex_id]],
-                                    const device SponzaVertex *verts [[buffer(0)]],
-                                    constant SponzaShadowUniforms &uniforms [[buffer(1)]]) {
-    SponzaVertex v = verts[vid];
-    return uniforms.lightViewProjection * uniforms.modelMatrix * float4(float3(v.position), 1.0);
-}
-
 struct SkinnedVertex {
     packed_float3 position;
     packed_float3 normal;
     packed_float2 uv;
     ushort4 joints;
     packed_float4 weights;
-    // Unused here -- this pass only needs position -- but MUST stay present,
-    // for the reason SponzaVertex above spells out: buffer(0) is the same
-    // buffer the colour pass reads, and this struct's own size is the stride
-    // Metal uses to index verts[vid]. Leaving it off read every vertex after
-    // the first from sixteen bytes short of where it was written, which drew
-    // the whole character as one shadow spread across the map.
+    // Unused here -- this pass only needs position -- but MUST stay
+    // present: buffer(0) is the same buffer the colour pass reads, and this
+    // struct's own size is the stride Metal uses to index verts[vid].
+    // Leaving it off read every vertex after the first from sixteen bytes
+    // short of where it was written, which drew the whole character as one
+    // shadow spread across the map.
     packed_float4 tangent;
 };
 
@@ -891,13 +856,6 @@ vertex float4 shadow_vertex_skinned(uint vid [[vertex_id]],
     return uniforms.lightViewProjection * worldPos;
 }
 "#;
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct SponzaShadowUniforms {
-    pub light_view_projection: [[f32; 4]; 4],
-    pub model_matrix: [[f32; 4]; 4],
-}
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -1261,7 +1219,6 @@ pub struct NativeMetalRenderer {
     shadow_map: metal::Texture,
 
     shadow_map_point: metal::Texture,
-    shadow_pipeline_sponza: Option<RenderPipelineState>,
     shadow_pipeline_skinned: Option<RenderPipelineState>,
 
     shadow_depth_state: metal::DepthStencilState,
@@ -1398,7 +1355,6 @@ pub struct NativeMetalRenderer {
     /// read once they have completed.
     last_command_buffers: Vec<(&'static str, metal::CommandBuffer)>,
     shadow_quality_requested: u8,
-    shadow_static: bool,
     shadow_dynamic: bool,
     frame_capture: Option<super::gpu_capture::FrameCapture>,
 }
@@ -2438,27 +2394,19 @@ impl NativeMetalRenderer {
         shadow_sampler_descriptor.set_compare_function(metal::MTLCompareFunction::LessEqual);
         let shadow_sampler = device.new_sampler(&shadow_sampler_descriptor);
 
-        let (shadow_pipeline_sponza, shadow_pipeline_skinned) =
+        let shadow_pipeline_skinned =
             match device.new_library_with_source(SHADOW_SHADER_SOURCE, &compile_options) {
                 Ok(shadow_library) => {
-                    let sponza_shadow_vertex_fn = shadow_library.get_function("shadow_vertex_sponza", None).unwrap();
-                    let sponza_descriptor = RenderPipelineDescriptor::new();
-                    sponza_descriptor.set_vertex_function(Some(&sponza_shadow_vertex_fn));
-                    sponza_descriptor.set_fragment_function(None);
-                    sponza_descriptor.set_depth_attachment_pixel_format(MTLPixelFormat::Depth32Float);
                     let skinned_shadow_vertex_fn = shadow_library.get_function("shadow_vertex_skinned", None).unwrap();
                     let skinned_descriptor = RenderPipelineDescriptor::new();
                     skinned_descriptor.set_vertex_function(Some(&skinned_shadow_vertex_fn));
                     skinned_descriptor.set_fragment_function(None);
                     skinned_descriptor.set_depth_attachment_pixel_format(MTLPixelFormat::Depth32Float);
-                    (
-                        device.new_render_pipeline_state(&sponza_descriptor).ok(),
-                        device.new_render_pipeline_state(&skinned_descriptor).ok(),
-                    )
+                    device.new_render_pipeline_state(&skinned_descriptor).ok()
                 }
                 Err(err) => {
                     eprintln!("[native_metal_renderer] shadow shader compile failed: {err}");
-                    (None, None)
+                    None
                 }
             };
 
@@ -2679,7 +2627,6 @@ impl NativeMetalRenderer {
             wound_noise,
             shadow_map,
             shadow_map_point,
-            shadow_pipeline_sponza,
             shadow_pipeline_skinned,
             shadow_depth_state,
             shadow_sampler,
@@ -2750,7 +2697,6 @@ impl NativeMetalRenderer {
             stats_enabled: std::env::var("NATIVE_STATS").is_ok(),
             last_command_buffers: Vec::new(),
             shadow_quality_requested: 0,
-            shadow_static: true,
             shadow_dynamic: true,
             frame_capture,
         }
@@ -3611,44 +3557,28 @@ impl NativeMetalRenderer {
     }
 
 
+    /// Draws the only things that cast at runtime: zombies, the player and
+    /// the weapon.
+    ///
+    /// The map does not. Its shadows are baked -- the lightmap's green
+    /// channel says whether the sun reaches each texel and the probe grid
+    /// says it for anything standing in the air -- so re-casting static
+    /// geometry every frame repeated work that was already in a texture. A
+    /// shadow that moves is the one kind that cannot be baked.
     fn draw_shadow_casters(
         &self,
         encoder: &metal::RenderCommandEncoderRef,
         light_view_projection: [[f32; 4]; 4],
         extracted: &[super::skinned_actor::SkinnedActorDraw],
         prepared: &[Option<PreparedActor>],
-        real_game_meshes: Option<&[Option<RealGameMeshDraw>]>,
     ) {
-        if let Some(meshes) = real_game_meshes.filter(|_| self.shadow_static) {
-            if let Some(pipeline) = self.shadow_pipeline_sponza.as_ref() {
-                encoder.set_render_pipeline_state(pipeline);
-                // The light's frustum, not the camera's: a wall behind the
-                // player still casts into the map in front of them.
-                let planes = frustum_planes(light_view_projection);
-                for m in meshes.iter().flatten().filter(|m| {
-                    !m.viewmodel
-                        && !sphere_outside(&planes, m.bounds_centre, m.bounds_radius)
-                }) {
-                    let uniforms = SponzaShadowUniforms { light_view_projection, model_matrix: m.model_matrix };
-                    encoder.set_vertex_buffer(0, Some(&m.vertex_buffer), 0);
-                    encoder.set_vertex_bytes(1, std::mem::size_of::<SponzaShadowUniforms>() as u64, &uniforms as *const _ as *const _);
-                    encoder.draw_indexed_primitives(
-                MTLPrimitiveType::Triangle,
-                m.index_count as u64,
-                if m.narrow_index { MTLIndexType::UInt16 } else { MTLIndexType::UInt32 },
-                &m.index_buffer,
-                0,
-            );
-                }
-            }
-        }
-
         if !self.shadow_dynamic {
             return;
         }
         let Some(pipeline) = self.shadow_pipeline_skinned.as_ref() else { return };
         encoder.set_render_pipeline_state(pipeline);
-        // The light's frustum, for the same reason the static casters use it.
+        // The light's frustum, not the camera's: an actor behind the player
+        // still casts into the map in front of them.
         let planes = frustum_planes(light_view_projection);
         for (actor, prepared) in extracted.iter().zip(prepared) {
             if !actor_in_view(actor, &planes) {
@@ -3721,7 +3651,6 @@ impl NativeMetalRenderer {
             self.msaa_enabled = snapshot.map_msaa_on;
             self.ensure_shadow_map_size(snapshot.shadow_quality);
             self.shadow_quality_requested = snapshot.shadow_quality;
-            self.shadow_static = snapshot.shadow_static;
             self.shadow_dynamic = snapshot.shadow_dynamic;
             self.render_resolution_scale = snapshot.render_resolution_scale.clamp(0.1, 1.0);
             if let Some(cam) = &snapshot.camera {
@@ -4162,7 +4091,7 @@ impl NativeMetalRenderer {
             shadow_encoder.set_depth_stencil_state(&self.shadow_depth_state);
 
             if self.shadow_quality > 0 {
-                self.draw_shadow_casters(shadow_encoder, light_view_projection, &extracted, &prepared, real_game_meshes_opt);
+                self.draw_shadow_casters(shadow_encoder, light_view_projection, &extracted, &prepared);
             }
             shadow_encoder.end_encoding();
             shadow_command_buffer.commit();
@@ -4192,7 +4121,7 @@ impl NativeMetalRenderer {
             let point_shadow_encoder = point_shadow_command_buffer.new_render_command_encoder(point_shadow_pass_descriptor);
             point_shadow_encoder.set_depth_stencil_state(&self.shadow_depth_state);
             if self.shadow_quality > 0 {
-                self.draw_shadow_casters(point_shadow_encoder, point_light_view_projection, &extracted, &prepared, real_game_meshes_opt);
+                self.draw_shadow_casters(point_shadow_encoder, point_light_view_projection, &extracted, &prepared);
             }
             point_shadow_encoder.end_encoding();
             point_shadow_command_buffer.commit();
