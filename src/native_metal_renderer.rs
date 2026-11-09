@@ -116,10 +116,24 @@ impl LightUniform {
     }
 }
 
+/// What the shaders get when the snapshot carries no point light and no sun.
+///
+/// The point half contributes nothing, and that is the whole point of the
+/// zero. It used to be a white light of range 4000 sitting at [400, 800,
+/// 400], which is not a placeholder -- at a thousand units out that is
+/// `atten` 0.57 of white diffuse added to every fragment of the map, on
+/// every frame that nobody was firing. Pulling the trigger swapped it for
+/// the real muzzle flash, whose range is a few metres, so the fill vanished
+/// everywhere outside the flash and the map went *darker* the moment it
+/// should have brightened.
+///
+/// The same 4000 already made the point shadow pass run for a light that
+/// does not exist; that half was fixed by asking the snapshot instead. This
+/// is the other half.
 const FALLBACK_LIGHT: LightUniform = LightUniform {
     position: [400.0, 800.0, 400.0],
-    range: 4000.0,
-    color: [1.0, 1.0, 1.0, 0.0],
+    range: 0.0,
+    color: [0.0, 0.0, 0.0, 0.0],
     sun_dir: [-0.33, -0.67, -0.33],
     _sun_pad: 0.0,
     sun_color: [1.0, 1.0, 1.0, 0.0],
