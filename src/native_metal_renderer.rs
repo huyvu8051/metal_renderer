@@ -506,8 +506,16 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
     // below crushed it to near-invisible on dark surfaces (the gun's black
     // metal) even though the math upstream was already computing it
     // correctly — this was the actual bug, not a missing specular term.
-    float3 diffuseTerm = clamp(pass.sunColor.rgb * sunDiffuse + pass.lightColor.rgb * pointDiffuse, 0.0, 1.0);
-    float3 specularTerm = (pass.sunColor.rgb * sunSpecular + pass.lightColor.rgb * pointSpecular);
+    // Kept apart until sunMask is known, because only the sun answers to it.
+    // Folded together early and masked at the end, a muzzle flash was
+    // multiplied by the sun's own visibility -- so the one light that exists
+    // to light a dark corner contributed nothing in exactly the corners it
+    // was for. Most of this map is such a corner: the baked atlas's alpha
+    // averages 34/255.
+    float3 sunDiffuseLight = pass.sunColor.rgb * sunDiffuse;
+    float3 pointDiffuseLight = pass.lightColor.rgb * pointDiffuse;
+    float3 sunSpecularLight = pass.sunColor.rgb * sunSpecular;
+    float3 pointSpecularLight = pass.lightColor.rgb * pointSpecular;
 
     float4 texColor = baseColorTexture.sample(texSampler, in.uv);
     float4 baseColor = texColor * mesh.baseColorFactor;
@@ -567,6 +575,8 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
     // marking metal out is the width of the highlight. Written here rather
     // than beside the terms above because it needs baseColor, which the
     // texture fetch below the lighting has not read yet up there.
+    float3 diffuseTerm = clamp(sunDiffuseLight * sunMask + pointDiffuseLight, 0.0, 1.0);
+    float3 specularTerm = sunSpecularLight * sunMask + pointSpecularLight;
     specularTerm *= mix(float3(kSpecularStrength), baseColor.rgb * kMetalSpecular, metallic);
     float3 diffuseAlbedo = baseColor.rgb * mix(1.0, kMetalDiffuse, metallic);
 
@@ -582,13 +592,13 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
     // read as the shadows going away, which is not an improvement and was
     // not the point.
     float3 ambientLin = ambient * ambient;
-    float3 diffuseLin = 0.65 * diffuseTerm * sunMask;
+    float3 diffuseLin = 0.65 * diffuseTerm;
     diffuseLin *= diffuseLin;
-    float3 specularLin = specularTerm * sunMask;
+    float3 specularLin = specularTerm;
     specularLin *= specularLin;
     float3 lit = diffuseAlbedo * (ambientLin + diffuseLin) + specularLin;
 #else
-    float3 lit = diffuseAlbedo * (ambient + 0.65 * diffuseTerm * sunMask) + specularTerm * sunMask;
+    float3 lit = diffuseAlbedo * (ambient + 0.65 * diffuseTerm) + specularTerm;
 #endif
     // Additive — no real Bloom pass exists in this renderer (see
     // ExtractedMesh::emissive's own doc comment for why these values are
@@ -916,9 +926,17 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
     // See SPONZA_SHADER_SOURCE's matching block for why specular is kept
     // separate from baseColor's multiply instead of folded into the same
     // term (that crushed it to near-invisible on dark surfaces).
-    float3 diffuseTerm = clamp(pass.sunColor.rgb * sunDiffuse + pass.lightColor.rgb * pointDiffuse, 0.0, 1.0);
-    float3 specularTerm = (pass.sunColor.rgb * sunSpecular + pass.lightColor.rgb * pointSpecular)
-                        * mix(kSpecularStrength, kWoundSpecular, wet);
+    // Kept apart until sunMask is known, because only the sun answers to it.
+    // Folded together early and masked at the end, a muzzle flash was
+    // multiplied by the sun's own visibility -- so the one light that exists
+    // to light a dark corner contributed nothing in exactly the corners it
+    // was for. Most of this map is such a corner: the baked atlas's alpha
+    // averages 34/255.
+    float3 sunDiffuseLight = pass.sunColor.rgb * sunDiffuse;
+    float3 pointDiffuseLight = pass.lightColor.rgb * pointDiffuse;
+    float3 sunSpecularLight = pass.sunColor.rgb * sunSpecular;
+    float3 pointSpecularLight = pass.lightColor.rgb * pointSpecular;
+    float specularStrength = mix(kSpecularStrength, kWoundSpecular, wet);
 
     float4 texColor = baseColorTexture.sample(texSampler, in.uv);
     float4 baseColor = texColor * mesh.baseColorFactor;
@@ -998,13 +1016,17 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
     // read as the shadows going away, which is not an improvement and was
     // not the point.
     float ambientLin = ambient * ambient;
-    float3 diffuseLin = 0.65 * diffuseTerm * sunMask;
+    float3 diffuseTerm = clamp(sunDiffuseLight * sunMask + pointDiffuseLight, 0.0, 1.0);
+    float3 specularTerm = (sunSpecularLight * sunMask + pointSpecularLight) * specularStrength;
+    float3 diffuseLin = 0.65 * diffuseTerm;
     diffuseLin *= diffuseLin;
-    float3 specularLin = specularTerm * sunMask;
+    float3 specularLin = specularTerm;
     specularLin *= specularLin;
     float3 lit = baseColor.rgb * (ambientLin + diffuseLin) + specularLin;
 #else
-    float3 lit = baseColor.rgb * (ambient + 0.65 * diffuseTerm * sunMask) + specularTerm * sunMask;
+    float3 diffuseTerm = clamp(sunDiffuseLight * sunMask + pointDiffuseLight, 0.0, 1.0);
+    float3 specularTerm = (sunSpecularLight * sunMask + pointSpecularLight) * specularStrength;
+    float3 lit = baseColor.rgb * (ambient + 0.65 * diffuseTerm) + specularTerm;
 #endif
 #if FEATURE_LINEAR_LIGHT
     lit = sqrt(max(lit, 0.0));
