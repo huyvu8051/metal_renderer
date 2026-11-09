@@ -319,6 +319,12 @@ constant float kSpecularStrength = 0.35;
 // a dielectric's. Neither is physical -- a metal has no diffuse and a far
 // stronger reflection -- they are what stands in for a reflection probe that
 // does not exist.
+// What the baked indirect term is worth, and what is left where the bake
+// found nothing. The gain is one because the bake already writes irradiance
+// in the range the old constant covered: an open texel comes back near the
+// sky colour's own 0.45, which is where the 0.42 it replaces sat.
+constant float kIndirectGain = 1.0;
+constant float kIndirectFloor = 0.06;
 constant float kMetalDiffuse = 0.45;
 constant float kMetalSpecular = 1.6;
 
@@ -522,14 +528,21 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
     // geometry, and every mesh that is not the map. Those keep the old
     // constant rather than reading texel zero, which is a corner of the atlas
     // and means nothing.
-    float ambient = 0.35;
+    float3 ambient = float3(0.35);
     float sunMask = 1.0;
     if (in.uv2.x > 0.0 || in.uv2.y > 0.0) {
-        float2 baked = lightmap.sample(texSampler, in.uv2).rg;
-        // Not all the way to black. Occlusion this strong is geometry a metre
-        // away, not a sealed box, and a floor that reads zero is a hole.
-        ambient = mix(0.06, 0.42, baked.r);
-        sunMask = baked.g;
+        float4 baked = lightmap.sample(texSampler, in.uv2);
+        // Indirect light with a colour, not a number: the bake walks the same
+        // hemisphere the occlusion did and keeps what each ray found -- sky
+        // where it left the map, the lit surface it struck where it did not.
+        // A shaded wall opposite a sunlit one takes that wall's colour, which
+        // a single grey ambient could never say.
+        //
+        // Floored, not taken all the way to black. A texel that saw nothing
+        // is geometry a metre away, not a sealed box, and a floor that reads
+        // zero is a hole.
+        ambient = max(baked.rgb * kIndirectGain, float3(kIndirectFloor));
+        sunMask = baked.a;
     }
     // A real metal has no diffuse at all, but there is no reflection probe
     // here for it to mirror instead -- taking it away entirely turned three of
@@ -554,7 +567,7 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
     // range 0.06..0.42 to 0.245..0.648 -- four times at the dark end. That
     // read as the shadows going away, which is not an improvement and was
     // not the point.
-    float ambientLin = ambient * ambient;
+    float3 ambientLin = ambient * ambient;
     float3 diffuseLin = 0.65 * diffuseTerm * sunMask;
     diffuseLin *= diffuseLin;
     float3 specularLin = specularTerm * sunMask;
