@@ -89,7 +89,10 @@ impl LightUniform {
 
     fn from_snapshots(light: Option<&LightSnapshot>, sun: Option<&SunSnapshot>, sun_fraction: f32, point_fraction: f32) -> Self {
         let (position, range, color_base) = match light {
-            Some(l) => (l.position, l.range, [l.color[0], l.color[1], l.color[2], 0.0]),
+            Some(l) => {
+                let gain = (l.intensity / POINT_LIGHT_REFERENCE_LUMENS).max(0.0);
+                (l.position, l.range, [l.color[0] * gain, l.color[1] * gain, l.color[2] * gain, 0.0])
+            }
             None => (FALLBACK_LIGHT.position, FALLBACK_LIGHT.range, FALLBACK_LIGHT.color),
         };
         let color = [color_base[0] * point_fraction, color_base[1] * point_fraction, color_base[2] * point_fraction, color_base[3]];
@@ -130,6 +133,12 @@ impl LightUniform {
 /// The same 4000 already made the point shadow pass run for a light that
 /// does not exist; that half was fixed by asking the snapshot instead. This
 /// is the other half.
+/// What a point light has to carry to come out at the shader's unit
+/// brightness. Not a physical conversion -- this renderer attenuates by
+/// `(1 - d/range)^2`, not inverse square, so there is no candela to match.
+/// It is a dial with a documented zero.
+const POINT_LIGHT_REFERENCE_LUMENS: f32 = 100_000.0;
+
 const FALLBACK_LIGHT: LightUniform = LightUniform {
     position: [400.0, 800.0, 400.0],
     range: 0.0,
@@ -575,7 +584,12 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
     // marking metal out is the width of the highlight. Written here rather
     // than beside the terms above because it needs baseColor, which the
     // texture fetch below the lighting has not read yet up there.
-    float3 diffuseTerm = clamp(sunDiffuseLight * sunMask + pointDiffuseLight, 0.0, 1.0);
+    // The clamp holds the sun and lets the point light past it. A muzzle
+    // flash is meant to blow out what it is next to, and capping the sum at
+    // one made 210000 lumens and a candle land on the same wall the same
+    // way. What stops it clipping to white is the encode at the end, where
+    // sqrt rolls the top off on its own.
+    float3 diffuseTerm = clamp(sunDiffuseLight * sunMask, 0.0, 1.0) + pointDiffuseLight;
     float3 specularTerm = sunSpecularLight * sunMask + pointSpecularLight;
     specularTerm *= mix(float3(kSpecularStrength), baseColor.rgb * kMetalSpecular, metallic);
     float3 diffuseAlbedo = baseColor.rgb * mix(1.0, kMetalDiffuse, metallic);
@@ -1016,7 +1030,7 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
     // read as the shadows going away, which is not an improvement and was
     // not the point.
     float ambientLin = ambient * ambient;
-    float3 diffuseTerm = clamp(sunDiffuseLight * sunMask + pointDiffuseLight, 0.0, 1.0);
+    float3 diffuseTerm = clamp(sunDiffuseLight * sunMask, 0.0, 1.0) + pointDiffuseLight;
     float3 specularTerm = (sunSpecularLight * sunMask + pointSpecularLight) * specularStrength;
     float3 diffuseLin = 0.65 * diffuseTerm;
     diffuseLin *= diffuseLin;
@@ -1024,7 +1038,7 @@ fragment float4 skinned_fragment(VertexOut in [[stage_in]],
     specularLin *= specularLin;
     float3 lit = baseColor.rgb * (ambientLin + diffuseLin) + specularLin;
 #else
-    float3 diffuseTerm = clamp(sunDiffuseLight * sunMask + pointDiffuseLight, 0.0, 1.0);
+    float3 diffuseTerm = clamp(sunDiffuseLight * sunMask, 0.0, 1.0) + pointDiffuseLight;
     float3 specularTerm = (sunSpecularLight * sunMask + pointSpecularLight) * specularStrength;
     float3 lit = baseColor.rgb * (ambient + 0.65 * diffuseTerm) + specularTerm;
 #endif

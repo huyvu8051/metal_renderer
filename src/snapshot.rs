@@ -223,6 +223,13 @@ pub struct LightSnapshot {
 
     pub color: [f32; 3],
     pub range: f32,
+    /// Lumens, as the host authored them. The renderer divides by
+    /// `POINT_LIGHT_REFERENCE_LUMENS` to get a gain, so a host that does not
+    /// think in lumens can send that constant and mean "normal".
+    ///
+    /// Brightness used to live entirely in `color`, which tops out at one --
+    /// so a muzzle flash and a candle lit a wall identically.
+    pub intensity: f32,
     /// What the game said about this light casting shadows. The renderer used
     /// to decide that for itself from `range`, which meant it ran a shadow
     /// pass for a light the game had explicitly marked as casting none.
