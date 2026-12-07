@@ -77,6 +77,23 @@ pub struct ExtractedMesh {
     /// be behind the tube wall.
     pub reticle: bool,
 
+    /// How strongly this surface fades towards its own silhouette, 0 for not
+    /// at all.
+    ///
+    /// What a shooter sees looking through a holographic sight with both eyes
+    /// open: the housing is far inside the eye's near focus, so it is thrown
+    /// out of focus and the aiming eye reads straight past it. A single screen
+    /// cannot reproduce the binocular half of that, so the housing is faded
+    /// instead -- and faded by facing angle rather than flatly, because an
+    /// evenly translucent shell reads as glass, not as something the eye is
+    /// ignoring. Edges turned away from the view go first, the face-on parts
+    /// hold, which is how a defocused object actually dissolves.
+    ///
+    /// Set by the host through `store_extracted_mesh`'s `decorate`: which
+    /// meshes are sight housings is the game's business, not this crate's.
+    /// Arrives at the shader in `MeshUniforms::material.z`.
+    pub ghost: f32,
+
     pub is_blend: bool,
     pub mesh_id: AssetId<Mesh>,
 }

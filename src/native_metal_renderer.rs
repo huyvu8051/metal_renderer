@@ -279,9 +279,11 @@ struct PassUniforms {
 struct MeshUniforms {
     float4 baseColorFactor;
     float4 emissive;
-    // x metallic, y roughness. Must match SponzaMeshUniforms field for
-    // field: Metal lays this out from this declaration, not from the Rust
-    // one, so a field missing here reads every matrix behind it short.
+    // x metallic, y roughness, z how far this surface fades towards its own
+    // silhouette (see ExtractedMesh::ghost), w unused. Must match
+    // SponzaMeshUniforms field for field: Metal lays this out from this
+    // declaration, not from the Rust one, so a field missing here reads every
+    // matrix behind it short.
     float4 material;
     float4x4 modelMatrix;
     float4x4 normalMatrix;
@@ -329,6 +331,12 @@ vertex VertexOut sponza_vertex(uint vid [[vertex_id]],
 // tilts the normal. One tile is 128 texels, so 0.5 puts the grain at about
 // two metres -- coarse enough to read as cast concrete rather than sandpaper.
 constant float kDetailScale = 0.5;
+
+// Shaping for the ghosted sight housing; see the use site in sponza_fragment.
+// Higher power pulls the fade tighter to the silhouette, so more of the shell
+// stays solid. The floor is how opaque the very rim stays.
+constant float kGhostEdgePower = 0.8;
+constant float kGhostFloor = 0.06;
 constant float kDetailDepth = 0.015;
 
 // Shininess exponent for the Blinn-Phong specular term — one fixed value
@@ -633,7 +641,22 @@ fragment float4 sponza_fragment(VertexOut in [[stage_in]],
 #if FEATURE_LINEAR_LIGHT
     lit = sqrt(max(lit, 0.0));
 #endif
-    return float4(lit, baseColor.a);
+    // A defocused object does not fade evenly: the parts of it turned away
+    // from the eye cover least ground per pixel and wash out first, while
+    // what faces the eye square on survives longest. Fading by facing angle
+    // reproduces that; fading the whole shell by one number reads as tinted
+    // glass instead, which is what the flat version looked like.
+    //
+    // `facing` is 1 head-on and 0 at the silhouette. kGhostFloor keeps the
+    // rim from reaching true zero, because a shell that vanishes completely
+    // at its edge stops reading as an object at all.
+    float alpha = baseColor.a;
+    if (mesh.material.z > 0.0) {
+        float facing = abs(dot(normalize(normal), viewDir));
+        float shaped = kGhostFloor + (1.0 - kGhostFloor) * pow(facing, kGhostEdgePower);
+        alpha *= mix(1.0, shaped, mesh.material.z);
+    }
+    return float4(lit, alpha);
 #endif
 }
 "#;
@@ -2180,6 +2203,8 @@ struct RealGameMeshDraw {
     viewmodel: bool,
     /// The sight's mark. See `ExtractedMesh::reticle`.
     reticle: bool,
+    /// Fade towards the silhouette. See `ExtractedMesh::ghost`.
+    ghost: f32,
     vertex_buffer: metal::Buffer,
     index_buffer: metal::Buffer,
     index_count: usize,
@@ -3207,7 +3232,7 @@ impl NativeMetalRenderer {
             let mesh_uniforms = SponzaMeshUniforms {
                 base_color_factor: m.base_color_factor,
                 emissive: m.emissive,
-                material: [m.metallic, m.roughness, 0.0, 0.0],
+                material: [m.metallic, m.roughness, m.ghost, 0.0],
                 model_matrix: m.model_matrix,
                 normal_matrix: normal_matrix_for(m.model_matrix),
             };
@@ -4189,6 +4214,7 @@ impl NativeMetalRenderer {
             let draw = RealGameMeshDraw {
                 viewmodel: mesh.viewmodel,
                 reticle: mesh.reticle,
+                ghost: mesh.ghost,
                 vertex_buffer,
                 index_buffer,
                 index_count,

@@ -196,8 +196,12 @@ pub fn store_extracted_mesh(
     reticle: bool,
     // Runs on the finished mesh before it is cached. The host uses it to
     // attach the map's baked lightmap, which this crate knows nothing about --
-    // it is not in the glTF and not in any Bevy component.
-    decorate: &impl Fn(&mut ExtractedMesh),
+    // it is not in the glTF and not in any Bevy component, and to set
+    // `ghost`, which is a fact about the game's sights.
+    //
+    // It is given the entity because both of those are per-entity decisions
+    // and `ExtractedMesh` does not carry the entity it came from.
+    decorate: &impl Fn(bevy::ecs::entity::Entity, &mut ExtractedMesh),
 ) {
     let slot = cache.slot_of.get(&entity).copied();
     let previous = slot.and_then(|slot| cache.entries.get(slot));
@@ -209,7 +213,7 @@ pub fn store_extracted_mesh(
         return;
     };
     let mut extracted = extracted;
-    decorate(&mut extracted);
+    decorate(entity, &mut extracted);
     if textures_pending {
         cache.awaiting_textures.insert(entity);
     } else {
@@ -311,6 +315,8 @@ pub fn extract_one_mesh(
         uv2: Vec::new(),
         viewmodel,
         reticle,
+        // Off unless the host's `decorate` turns it on.
+        ghost: 0.0,
         positions,
         normals,
         uvs,
