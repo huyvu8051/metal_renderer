@@ -101,7 +101,6 @@ pub struct ExtractedMesh {
 ///
 /// Sent by the host from the fitted sight's own eye socket, because only the
 /// host knows which sight is on the weapon and where its glass sits.
-#[derive(Clone, Copy)]
 pub struct ScopeWindow {
     pub centre: [f32; 3],
     /// Down the bore, pointing away from the eye.
@@ -127,20 +126,6 @@ pub struct ScopeWindow {
     /// How deep the black fades in at the rim of the picture, in metres.
     /// Zero leaves the hard edge the depth test gives on its own.
     pub picture_feather: f32,
-    /// How much bigger the world looks through the glass, 1.0 for not at all.
-    ///
-    /// Above 1.0 the renderer draws the world a second time down the bore,
-    /// at a narrow field of view, and prints that into the lens -- which is
-    /// what lets the main camera keep an ordinary field of view while the
-    /// picture alone is magnified. The whole screen used to narrow instead,
-    /// and that is the thing being replaced: it magnified the periphery and
-    /// the weapon along with the target, so aiming a sniper scope threw away
-    /// every bit of situational awareness the player had.
-    ///
-    /// At 1.0 none of that runs. A holographic is 1x by definition, and for
-    /// it the cheap depth-stamped opening is not an approximation of
-    /// anything -- it is exactly right.
-    pub magnification: f32,
 }
 
 pub struct CameraSnapshot {

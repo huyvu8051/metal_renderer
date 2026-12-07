@@ -1160,34 +1160,6 @@ struct LineUniforms {
     pub view_projection: [[f32; 4]; 4],
 }
 
-/// A corner of the magnified picture. Matches `ScopeVertex` in
-/// SCOPE_SHADER_SOURCE field for field.
-/// How far the game's camera sees. Shared with the bore pass, which has to
-/// reach exactly as far or the two pictures disagree about what is there.
-const REAL_GAME_FAR: f32 = 500.0;
-
-/// How big the bore pass renders. Square, and generous: it is stretched
-/// across the lens by the magnification, so anything less shows as softness
-/// exactly where the player is looking hardest.
-///
-/// 2048 costs 16MB of colour and as much again of depth, both allocated once
-/// and only the first time a magnified sight is looked through.
-///
-/// Worth knowing before reaching for it again: raising this from 1024 to
-/// 2048 was measured, on the M24 at 2.68x, to change 0.05% of the lens's
-/// pixels by more than one step out of 255. The circle is about 340 pixels
-/// across on screen, so 1024 already oversamples it threefold. What softness
-/// there is comes from magnifying a near wall's own texture past its
-/// resolution, which no render target can undo.
-const SCOPE_PICTURE_PX: u64 = 2048;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ScopeVertex {
-    position: [f32; 3],
-    uv: [f32; 2],
-}
-
 
 
 const UI_SHADER_SOURCE: &str = r#"
@@ -1238,47 +1210,6 @@ struct UiVertex {
 struct UiUniforms {
     tint: [f32; 4],
 }
-
-/// The magnified picture, printed into the lens.
-///
-/// Nothing but a textured triangle fan: the work is in choosing the matrix
-/// the picture was rendered with, not in shading it. Opaque, because what it
-/// covers is the unmagnified world and the whole point is that the two do not
-/// agree inside the glass.
-const SCOPE_SHADER_SOURCE: &str = r#"
-#include <metal_stdlib>
-using namespace metal;
-
-struct ScopeVertex {
-    packed_float3 position;
-    packed_float2 uv;
-};
-
-struct ScopeUniforms {
-    float4x4 viewProjection;
-};
-
-struct ScopeVertexOut {
-    float4 position [[position]];
-    float2 uv;
-};
-
-vertex ScopeVertexOut scope_vertex(uint vid [[vertex_id]],
-                                   const device ScopeVertex *verts [[buffer(0)]],
-                                   constant ScopeUniforms &uniforms [[buffer(1)]]) {
-    ScopeVertexOut out;
-    ScopeVertex v = verts[vid];
-    out.position = uniforms.viewProjection * float4(float3(v.position), 1.0);
-    out.uv = float2(v.uv);
-    return out;
-}
-
-fragment float4 scope_fragment(ScopeVertexOut in [[stage_in]],
-                               texture2d<float> picture [[texture(0)]],
-                               sampler pictureSampler [[sampler(0)]]) {
-    return float4(picture.sample(pictureSampler, in.uv).rgb, 1.0);
-}
-"#;
 
 const BLIT_SHADER_SOURCE: &str = r#"
 #include <metal_stdlib>
@@ -1503,13 +1434,6 @@ pub struct NativeMetalRenderer {
 
     scene_color_size: (u64, u64),
     scene_color_texture: metal::Texture,
-    /// Where the second pass down the bore lands, and the depth it needs to
-    /// sort itself out. Square: the picture it fills is a circle, so there is
-    /// no aspect to honour, and a square keeps the magnification the same
-    /// across as it is up.
-    scope_color_texture: Option<metal::Texture>,
-    scope_depth_texture: Option<metal::Texture>,
-    scope_target_px: u64,
 
     blit_pipeline: Option<RenderPipelineState>,
     blit_vertex_buffer: metal::Buffer,
@@ -1605,10 +1529,6 @@ pub struct NativeMetalRenderer {
     /// fail against without painting anything.
     disc_pipeline: Option<metal::RenderPipelineState>,
     disc_pipeline_no_msaa: Option<metal::RenderPipelineState>,
-    /// The same disc, but printing the magnified picture instead of writing
-    /// depth alone.
-    scope_picture_pipeline: Option<metal::RenderPipelineState>,
-    scope_picture_pipeline_no_msaa: Option<metal::RenderPipelineState>,
     /// Opaque slots in draw order, grouped by texture pair. The pass itself
     /// never sorts, and a spawning casing only appends.
     opaque_order: Vec<usize>,
@@ -1658,7 +1578,6 @@ pub struct NativeMetalRenderer {
     ui_pipeline: Option<RenderPipelineState>,
     ui_pipeline_no_msaa: Option<RenderPipelineState>,
     ui_sampler: metal::SamplerState,
-    scope_sampler: metal::SamplerState,
     font_atlas_texture: metal::Texture,
 
 
@@ -2214,43 +2133,6 @@ impl ScopeLens {
             for position in [hub, self.world(self.points[i], 0.002), self.world(self.points[j], 0.002)] {
                 verts.push(LineVertex { position, color: [0.0; 4] });
             }
-        }
-        verts
-    }
-
-    /// The same fan, carrying where to read the magnified picture.
-    ///
-    /// `right` and `up` are the bore camera's own axes, not this plane's
-    /// arbitrary ones: the picture was rendered with them, so the lens has to
-    /// be read with them or the view inside the glass comes out rolled.
-    ///
-    /// The square the texture holds is the picture circle's bounding box, so
-    /// a point at the rim lands on the edge of the texture and the centre
-    /// lands at its middle. v runs the other way because texture rows start
-    /// at the top and the world does not.
-    fn textured_fan(
-        &self,
-        right: bevy::math::Vec3,
-        up: bevy::math::Vec3,
-        picture_centre: bevy::math::Vec3,
-        picture_radius: f32,
-    ) -> Vec<ScopeVertex> {
-        let corner = |p: bevy::math::Vec2| {
-            let position = self.world(p, 0.002);
-            let offset = bevy::math::Vec3::from_array(position) - picture_centre;
-            ScopeVertex {
-                position,
-                uv: [
-                    0.5 + 0.5 * offset.dot(right) / picture_radius,
-                    0.5 - 0.5 * offset.dot(up) / picture_radius,
-                ],
-            }
-        };
-        let hub = corner(self.mid);
-        let mut verts = Vec::with_capacity(self.points.len() * 3);
-        for i in 0..self.points.len() {
-            let j = (i + 1) % self.points.len();
-            verts.extend([hub, corner(self.points[i]), corner(self.points[j])]);
         }
         verts
     }
@@ -2908,34 +2790,6 @@ impl NativeMetalRenderer {
                 }
             };
 
-        // The same fan as the disc above, drawn with colour this time. It
-        // still writes depth, which is what the mark, the rim shadow and the
-        // opening's own disc are all tested against afterwards -- so this
-        // slots in where the depth-only stamp was and the rest of the
-        // sequence does not know the difference.
-        let (scope_picture_pipeline, scope_picture_pipeline_no_msaa) =
-            match device.new_library_with_source(SCOPE_SHADER_SOURCE, &compile_options) {
-                Ok(library) => {
-                    let vertex_fn = library.get_function("scope_vertex", None).unwrap();
-                    let fragment_fn = library.get_function("scope_fragment", None).unwrap();
-                    let build = |sample_count: u64| {
-                        let descriptor = build_quad_descriptor(&vertex_fn, &fragment_fn, sample_count);
-                        descriptor.set_depth_attachment_pixel_format(MTLPixelFormat::Depth32Float);
-                        let colour = descriptor.color_attachments().object_at(0).unwrap();
-                        colour.set_blending_enabled(false);
-                        descriptor
-                    };
-                    (
-                        device.new_render_pipeline_state(&build(MSAA_SAMPLE_COUNT)).ok(),
-                        device.new_render_pipeline_state(&build(1)).ok(),
-                    )
-                }
-                Err(err) => {
-                    eprintln!("[native_metal_renderer] scope picture shader compile failed: {err}");
-                    (None, None)
-                }
-            };
-
         let blit_pipeline = match device.new_library_with_source(BLIT_SHADER_SOURCE, &compile_options) {
             Ok(library) => {
                 let vertex_fn = library.get_function("blit_vertex", None).unwrap();
@@ -3018,15 +2872,6 @@ impl NativeMetalRenderer {
         ui_sampler_descriptor.set_address_mode_s(metal::MTLSamplerAddressMode::ClampToEdge);
         ui_sampler_descriptor.set_address_mode_t(metal::MTLSamplerAddressMode::ClampToEdge);
         let ui_sampler = device.new_sampler(&ui_sampler_descriptor);
-        // Linear, unlike the UI's: the picture is magnified by definition, so
-        // its texels land between the screen's and nearest sampling would show
-        // the second pass's resolution as blocks.
-        let scope_sampler_descriptor = metal::SamplerDescriptor::new();
-        scope_sampler_descriptor.set_min_filter(metal::MTLSamplerMinMagFilter::Linear);
-        scope_sampler_descriptor.set_mag_filter(metal::MTLSamplerMinMagFilter::Linear);
-        scope_sampler_descriptor.set_address_mode_s(metal::MTLSamplerAddressMode::ClampToEdge);
-        scope_sampler_descriptor.set_address_mode_t(metal::MTLSamplerAddressMode::ClampToEdge);
-        let scope_sampler = device.new_sampler(&scope_sampler_descriptor);
         let font_atlas_texture = build_font_atlas(&device);
         let joint_ring = JointRing::new(&device, 1 << 20);
 
@@ -3065,9 +2910,6 @@ impl NativeMetalRenderer {
             render_resolution_scale: 1.0,
             scene_color_size: (0, 0),
             scene_color_texture,
-            scope_color_texture: None,
-            scope_depth_texture: None,
-            scope_target_px: 0,
             blit_pipeline,
             blit_vertex_buffer,
             camera_position: [0.0, 2.5, 2.0],
@@ -3093,9 +2935,6 @@ impl NativeMetalRenderer {
             scope_window: None,
             disc_pipeline,
             disc_pipeline_no_msaa,
-            scope_sampler,
-            scope_picture_pipeline,
-            scope_picture_pipeline_no_msaa,
             opaque_order: Vec::new(),
             opaque_in_order: Vec::new(),
             opaque_pending: 0,
@@ -3278,14 +3117,6 @@ impl NativeMetalRenderer {
         // The scope pass leaves the weapon out; every other pass leaves the
         // reticle out. Both are render layers the windowed build has and the
         // snapshot had no way to express until now.
-        //
-        // True while drawing the magnified picture down the bore. That pass
-        // is the world as the glass sees it, so the weapon, the arms and the
-        // mark are all left out of it -- drawn there they would appear inside
-        // the lens, which is a sight looking at itself. It also skips the
-        // opening's own machinery: there is no eyepiece to shadow or cut
-        // against from inside the eyepiece.
-        bore_pass: bool,
     ) {
         // Set aside by the opaque walk and the skinned pass, drawn once the
         // world is down. Out here because setting aside and drawing are two
@@ -3441,9 +3272,6 @@ impl NativeMetalRenderer {
                 .filter_map(|slot| meshes.get(*slot).and_then(|m| m.as_ref()))
                 .filter(|m| !m.is_blend && draws_in_view(m, &planes))
             {
-                if bore_pass && (m.viewmodel || m.reticle) {
-                    continue;
-                }
                 if clipping_marks && m.reticle {
                     marks.push(m);
                     continue;
@@ -3561,9 +3389,6 @@ impl NativeMetalRenderer {
                 continue;
             }
             let Some(prepared) = prepared.as_ref() else { continue };
-            if bore_pass && actor.viewmodel {
-                continue;
-            }
             if masked_by_scope && actor.viewmodel {
                 late_actors.push((actor, prepared));
                 continue;
@@ -3633,7 +3458,7 @@ impl NativeMetalRenderer {
                 // the picture does not cover, and last the opening's own disc,
                 // which shuts the weapon out of all of it.
                 if self.scope_window.as_ref().is_some_and(|w| w.picture_radius > 0.0) {
-                    self.stamp_scope_picture(encoder, view_projection, msaa_enabled, camera_pos);
+                    self.stamp_scope_picture(encoder, view_projection, msaa_enabled);
                 } else {
                     self.stamp_scope_disc(encoder, view_projection, msaa_enabled);
                 }
@@ -3849,60 +3674,6 @@ impl NativeMetalRenderer {
         Some(ScopeLens { points, mid, u, v, centre: open_centre, forward })
     }
 
-    /// Where the bore camera stands, which way it looks, and how narrow it is.
-    ///
-    /// Narrow is the whole trick. A scope of three power shows, inside its
-    /// glass, a third of the angle that circle covers on screen -- so the
-    /// second camera is given exactly that angle and its picture, printed
-    /// across the circle, comes out three times life size. The main camera
-    /// is left alone at whatever field of view the player plays at, which is
-    /// what keeps the periphery honest.
-    ///
-    /// `right` and `up` come back with it because the fan has to be lettered
-    /// in the same frame the picture was drawn in.
-    fn scope_camera(
-        &self,
-        window: &super::snapshot::ScopeWindow,
-        camera_pos: [f32; 3],
-    ) -> Option<(
-        [[f32; 4]; 4],
-        bevy::math::Vec3,
-        bevy::math::Vec3,
-        bevy::math::Vec3,
-    )> {
-        if window.magnification <= 1.0 || window.picture_radius <= 0.0 {
-            return None;
-        }
-        let forward = bevy::math::Vec3::from_array(window.forward).normalize_or_zero();
-        if forward == bevy::math::Vec3::ZERO {
-            return None;
-        }
-        let eye = bevy::math::Vec3::from_array(camera_pos);
-        let picture = bevy::math::Vec3::from_array(window.picture_centre);
-        // Along the bore, which is the only direction that matters: the
-        // picture was placed straight ahead of the eye, so this is how far
-        // away the circle the texture has to fill actually is.
-        let reach = (picture - eye).dot(forward);
-        if reach <= 1e-4 {
-            return None;
-        }
-
-        // Matching look_at's own basis, so the fan and the picture agree.
-        let up_hint = if forward.y.abs() > 0.99 {
-            bevy::math::Vec3::Z
-        } else {
-            bevy::math::Vec3::Y
-        };
-        let right = forward.cross(up_hint).normalize();
-        let up = right.cross(forward).normalize();
-
-        let half_angle = (window.picture_radius / reach).atan();
-        let fov = 2.0 * half_angle / window.magnification;
-        let view = look_at(camera_pos, (eye + forward).to_array(), up.to_array());
-        let projection = perspective(fov, 1.0, 0.05, REAL_GAME_FAR);
-        Some((mat_mul(projection, view), right, up, eye + forward * reach))
-    }
-
     /// The sight picture, into depth alone, two millimetres nearer the eye
     /// than anything else here.
     ///
@@ -3914,53 +3685,14 @@ impl NativeMetalRenderer {
         encoder: &metal::RenderCommandEncoderRef,
         view_projection: [[f32; 4]; 4],
         msaa_enabled: bool,
-        camera_pos: [f32; 3],
     ) {
         let Some(window) = self.scope_window.as_ref() else { return };
         if window.picture_radius <= 0.0 {
             return;
         }
-        let Some(lens) = self.scope_lens(window) else { return };
-
-        // A magnified sight has a picture of its own, rendered down the bore
-        // this frame, and printing it is what the whole second pass was for.
-        // Everything after this -- the mark, the rim shadow, the opening's
-        // disc -- reads the depth it writes, exactly as it read the depth the
-        // colourless stamp used to write, so nothing downstream changes.
-        if let Some(texture) = self.scope_color_texture.as_ref() {
-            if let Some((_, right, up, picture_centre)) = self.scope_camera(window, camera_pos) {
-                let pipeline = if msaa_enabled {
-                    self.scope_picture_pipeline.as_ref()
-                } else {
-                    self.scope_picture_pipeline_no_msaa.as_ref()
-                };
-                if let Some(pipeline) = pipeline {
-                    let verts = lens.textured_fan(right, up, picture_centre, window.picture_radius);
-                    let buffer = self.device.new_buffer_with_data(
-                        verts.as_ptr() as *const _,
-                        (verts.len() * std::mem::size_of::<ScopeVertex>()) as u64,
-                        MTLResourceOptions::StorageModeShared,
-                    );
-                    let uniforms = LineUniforms { view_projection };
-                    encoder.set_render_pipeline_state(pipeline);
-                    encoder.set_depth_stencil_state(&self.depth_state);
-                    encoder.set_cull_mode(metal::MTLCullMode::None);
-                    encoder.set_vertex_buffer(0, Some(&buffer), 0);
-                    encoder.set_vertex_bytes(
-                        1,
-                        std::mem::size_of::<LineUniforms>() as u64,
-                        &uniforms as *const _ as *const _,
-                    );
-                    encoder.set_fragment_texture(0, Some(texture));
-                    encoder.set_fragment_sampler_state(0, Some(&self.scope_sampler));
-                    encoder.draw_primitives(MTLPrimitiveType::Triangle, 0, verts.len() as u64);
-                    return;
-                }
-            }
-        }
-
         let pipeline = if msaa_enabled { &self.disc_pipeline } else { &self.disc_pipeline_no_msaa };
         let Some(pipeline) = pipeline else { return };
+        let Some(lens) = self.scope_lens(window) else { return };
         self.draw_scope_disc(encoder, view_projection, pipeline, &lens.fan());
     }
 
@@ -4097,35 +3829,6 @@ impl NativeMetalRenderer {
         // A brand new texture holds nothing the shader may read.
         self.point_shadow_map_neutral = false;
         self.shadow_quality = quality;
-    }
-
-    /// The colour and depth the bore pass renders into.
-    ///
-    /// Allocated the first time a magnified sight is actually looked through
-    /// and kept after that: every weapon in the game shares one, because only
-    /// one sight can be at the eye at a time.
-    fn ensure_scope_targets(&mut self, size: u64) -> (metal::Texture, metal::Texture) {
-        if self.scope_target_px != size {
-            self.scope_color_texture = None;
-            self.scope_depth_texture = None;
-        }
-        if self.scope_color_texture.is_none() {
-            let descriptor = metal::TextureDescriptor::new();
-            descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
-            descriptor.set_width(size);
-            descriptor.set_height(size);
-            descriptor.set_storage_mode(metal::MTLStorageMode::Private);
-            descriptor.set_usage(
-                metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead,
-            );
-            self.scope_color_texture = Some(self.device.new_texture(&descriptor));
-            self.scope_depth_texture = Some(Self::make_shadow_texture(&self.device, size));
-            self.scope_target_px = size;
-        }
-        (
-            self.scope_color_texture.clone().unwrap(),
-            self.scope_depth_texture.clone().unwrap(),
-        )
     }
 
     fn ensure_scene_color_texture(&mut self, width: u64, height: u64) -> metal::Texture {
@@ -4327,13 +4030,6 @@ impl NativeMetalRenderer {
         timings.render_size = (render_width, render_height);
         timings.skipped_blit = skip_blit;
         let offscreen = (!skip_blit).then(|| self.ensure_scene_color_texture(render_width, render_height));
-        // Claimed here and not where the bore pass is encoded: the drawable
-        // taken a few lines down holds a borrow of self for the rest of the
-        // frame, and allocating a texture wants a mutable one.
-        let scope_targets = self
-            .scope_window
-            .filter(|w| w.magnification > 1.0 && w.picture_radius > 0.0)
-            .map(|_| self.ensure_scope_targets(SCOPE_PICTURE_PX));
         // next_drawable blocks until the display hands one back, so this is
         // where "the GPU or the refresh rate is the limit" shows up — keep it
         // out of the encode numbers.
@@ -4623,7 +4319,7 @@ impl NativeMetalRenderer {
         let passes_start = std::time::Instant::now();
 
         let aspect = width as f32 / height.max(1) as f32;
-        let far = if is_real_game { REAL_GAME_FAR } else { 100.0 };
+        let far = if is_real_game { 500.0 } else { 100.0 };
 
         let (look_dir, up) = if is_real_game {
             let rotation = bevy::math::Quat::from_array(self.real_game_camera_rotation);
@@ -4783,58 +4479,6 @@ impl NativeMetalRenderer {
         depth_attachment.set_store_action(MTLStoreAction::DontCare);
         depth_attachment.set_clear_depth(1.0);
 
-        // The world a second time, down the bore, before the frame the player
-        // sees -- it has to be finished by the time the lens is printed, and
-        // the lens is printed in the middle of that frame.
-        //
-        // No multisampling: this is magnified on its way to the screen, so an
-        // edge in it covers several pixels by the time it is seen and the
-        // sampling that would have smoothed it is doing nothing useful.
-        if let (Some(window), Some((colour, depth))) = (self.scope_window, scope_targets) {
-            // Only when there is somewhere to print it. The opening and the
-            // sight picture come apart the moment the weapon is anywhere but
-            // at the eye, and with them apart the lens is empty -- so hip
-            // firing with a scoped rifle would otherwise pay for a second
-            // rendering of the world, every frame, to fill a circle nobody
-            // can see.
-            if self.scope_lens(&window).is_some()
-                && let Some((bore_view_projection, _, _, _)) =
-                    self.scope_camera(&window, self.camera_position)
-            {
-                let bore_descriptor = RenderPassDescriptor::new();
-                let bore_colour = bore_descriptor.color_attachments().object_at(0).unwrap();
-                bore_colour.set_texture(Some(&colour));
-                bore_colour.set_load_action(MTLLoadAction::Clear);
-                bore_colour.set_store_action(MTLStoreAction::Store);
-                bore_colour.set_clear_color(metal::MTLClearColor::new(0.0, 0.0, 0.0, 1.0));
-                let bore_depth = bore_descriptor.depth_attachment().unwrap();
-                bore_depth.set_texture(Some(&depth));
-                bore_depth.set_load_action(MTLLoadAction::Clear);
-                bore_depth.set_store_action(MTLStoreAction::DontCare);
-                bore_depth.set_clear_depth(1.0);
-
-                let bore_buffer = self.queue.new_command_buffer();
-                let bore_encoder = bore_buffer.new_render_command_encoder(bore_descriptor);
-                bore_encoder.set_depth_stencil_state(&self.depth_state);
-                self.draw_scene(
-                    bore_encoder,
-                    bore_view_projection,
-                    light,
-                    &extracted,
-                    &prepared,
-                    now,
-                    real_game_meshes_opt,
-                    false,
-                    light_view_projection,
-                    point_light_view_projection,
-                    self.camera_position,
-                    true,
-                );
-                bore_encoder.end_encoding();
-                bore_buffer.commit();
-            }
-        }
-
         timings.prepasses_ms = passes_start.elapsed().as_secs_f32() * 1000.0;
         let scene_start = std::time::Instant::now();
         let command_buffer = self.queue.new_command_buffer();
@@ -4852,7 +4496,6 @@ impl NativeMetalRenderer {
             light_view_projection,
             point_light_view_projection,
             self.camera_position,
-            false,
         );
 
 
