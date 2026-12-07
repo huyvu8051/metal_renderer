@@ -1169,7 +1169,17 @@ const REAL_GAME_FAR: f32 = 500.0;
 /// How big the bore pass renders. Square, and generous: it is stretched
 /// across the lens by the magnification, so anything less shows as softness
 /// exactly where the player is looking hardest.
-const SCOPE_PICTURE_PX: u64 = 1024;
+///
+/// 2048 costs 16MB of colour and as much again of depth, both allocated once
+/// and only the first time a magnified sight is looked through.
+///
+/// Worth knowing before reaching for it again: raising this from 1024 to
+/// 2048 was measured, on the M24 at 2.68x, to change 0.05% of the lens's
+/// pixels by more than one step out of 255. The circle is about 340 pixels
+/// across on screen, so 1024 already oversamples it threefold. What softness
+/// there is comes from magnifying a near wall's own texture past its
+/// resolution, which no render target can undo.
+const SCOPE_PICTURE_PX: u64 = 2048;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
