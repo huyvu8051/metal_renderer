@@ -4718,10 +4718,42 @@ impl NativeMetalRenderer {
             let rise = across.cross(forward).normalize_or_zero();
             let focus = eye + forward * SIGHT_FOCUS_METRES;
             let weight = 1.0 / SIGHT_PUPIL_SAMPLES as f32;
+            // The frame's own meshes, pulled out once.
+            //
+            // draw_scene builds a texture-grouped draw order before it draws
+            // anything, which means a hash map and a sort over every mesh in
+            // the world. Handing it the whole list 48 times did that 48 times
+            // to find the same three meshes, and that walk -- not the drawing
+            // -- was almost all of what this pass cost.
+            //
+            // The slice it gets is shorter than the one blend_slots indexes
+            // into, so those lookups miss and the blended meshes sit the pass
+            // out, which is what the defocus gate wanted anyway.
+            let housing: Vec<Option<RealGameMeshDraw>> = self
+                .real_game_draws
+                .iter()
+                .filter(|m| m.as_ref().is_some_and(|m| m.defocus > 0.0))
+                .cloned()
+                .collect();
             // One buffer, many encoders. Each look needs its own pass because
             // each needs its own depth, but a command buffer apiece was paying
             // the submission cost four dozen times for one small object.
             let accum_buffer = self.queue.new_command_buffer();
+
+            let accum_descriptor = RenderPassDescriptor::new();
+            let accum_colour_attachment =
+                accum_descriptor.color_attachments().object_at(0).unwrap();
+            accum_colour_attachment.set_texture(Some(&accum_colour));
+            accum_colour_attachment.set_store_action(MTLStoreAction::Store);
+            accum_colour_attachment
+                .set_clear_color(metal::MTLClearColor::new(0.0, 0.0, 0.0, 0.0));
+            let accum_depth_attachment = accum_descriptor.depth_attachment().unwrap();
+            accum_depth_attachment.set_texture(Some(&accum_depth));
+            // Every look needs the depth to itself: within one, the near face
+            // of the frame has to win. Only the colour carries over.
+            accum_depth_attachment.set_load_action(MTLLoadAction::Clear);
+            accum_depth_attachment.set_store_action(MTLStoreAction::DontCare);
+            accum_depth_attachment.set_clear_depth(1.0);
 
             for sample in 0..SIGHT_PUPIL_SAMPLES {
                 let (dx, dy) = Self::pupil_offset(
@@ -4735,24 +4767,16 @@ impl NativeMetalRenderer {
                     look_at(from.to_array(), focus.to_array(), up),
                 );
 
-                let descriptor = RenderPassDescriptor::new();
-                let colour = descriptor.color_attachments().object_at(0).unwrap();
-                colour.set_texture(Some(&accum_colour));
                 // Cleared once, then kept: the sum is what is being built.
-                colour.set_load_action(if sample == 0 {
+                // Everything else about this descriptor is the same for all
+                // 48, so it is built once outside and only this is touched.
+                accum_colour_attachment.set_load_action(if sample == 0 {
                     MTLLoadAction::Clear
                 } else {
                     MTLLoadAction::Load
                 });
-                colour.set_store_action(MTLStoreAction::Store);
-                colour.set_clear_color(metal::MTLClearColor::new(0.0, 0.0, 0.0, 0.0));
-                let depth = descriptor.depth_attachment().unwrap();
-                depth.set_texture(Some(&accum_depth));
-                depth.set_load_action(MTLLoadAction::Clear);
-                depth.set_store_action(MTLStoreAction::DontCare);
-                depth.set_clear_depth(1.0);
 
-                let accum_encoder = accum_buffer.new_render_command_encoder(descriptor);
+                let accum_encoder = accum_buffer.new_render_command_encoder(&accum_descriptor);
                 accum_encoder.set_depth_stencil_state(&self.depth_state);
                 accum_encoder.set_blend_color(weight, weight, weight, weight);
                 self.draw_scene(
@@ -4762,7 +4786,7 @@ impl NativeMetalRenderer {
                     &extracted,
                     &prepared,
                     now,
-                    real_game_meshes_opt,
+                    Some(housing.as_slice()),
                     false,
                     light_view_projection,
                     point_light_view_projection,
