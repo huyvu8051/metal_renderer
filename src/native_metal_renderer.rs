@@ -1241,6 +1241,32 @@ fragment float4 blit_fragment(BlitVertexOut in [[stage_in]],
 }
 "#;
 
+/// How wide the eye is taken to be while looking through a sight, in metres.
+///
+/// A human pupil opens to about 5mm in the dark and closes to 2mm in
+/// sunlight. The reference photographs were taken through a camera lens,
+/// whose opening is wider than either -- but the effect in them is *less*
+/// complete than a wide pupil gives here, because the sight fills far less of
+/// their frame than it does of a shouldered weapon's.
+///
+/// 8mm is where the two agree: the hood and the frame around the glass give
+/// way, and the body underneath stays as a soft mass, which is what the
+/// photographs show. 18mm dissolved the body too, and a sight with no body
+/// left reads as a bug rather than as an eye looking past something.
+const SIGHT_PUPIL_METRES: f32 = 0.008;
+
+/// Where the eye is focused while looking through a sight. Far enough away
+/// that everything on the weapon is hopelessly out of it, which is the whole
+/// point -- a shooter looks at what is being shot, not at the glass.
+const SIGHT_FOCUS_METRES: f32 = 30.0;
+
+/// How many points across the pupil the frame is drawn from.
+///
+/// This is the sample count of an integral, so too few shows up as banding --
+/// distinct ghosts of the frame rather than one that fades. Arranged as a
+/// spiral rather than a grid so no two of them line up along an edge.
+const SIGHT_PUPIL_SAMPLES: usize = 48;
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct BlitVertex {
@@ -1434,11 +1460,24 @@ pub struct NativeMetalRenderer {
 
     scene_color_size: (u64, u64),
     scene_color_texture: metal::Texture,
+    /// Where the sight's frame is added up, one draw per point across the
+    /// pupil. Carries premultiplied alpha: a pixel the frame covered from
+    /// half the points comes out half as bright and half opaque, which is
+    /// what makes it composite correctly without a second thought.
+    sight_accum_texture: Option<metal::Texture>,
+    sight_accum_depth: Option<metal::Texture>,
+    sight_accum_size: (u64, u64),
+    /// The blit, but blending premultiplied instead of overwriting.
+    sight_composite_pipeline: Option<metal::RenderPipelineState>,
+    sight_composite_pipeline_no_msaa: Option<metal::RenderPipelineState>,
 
     blit_pipeline: Option<RenderPipelineState>,
     blit_vertex_buffer: metal::Buffer,
     sponza_pipeline: Option<RenderPipelineState>,
     sponza_pipeline_no_msaa: Option<RenderPipelineState>,
+    /// The same shading, added up instead of written down. See
+    /// `ExtractedMesh::defocus`.
+    sight_accum_pipeline: Option<RenderPipelineState>,
     sponza_blend_pipeline: Option<RenderPipelineState>,
     sponza_blend_pipeline_no_msaa: Option<RenderPipelineState>,
     /// The blended variant for the few transparent meshes that do carry a
@@ -2180,6 +2219,8 @@ struct RealGameMeshDraw {
     viewmodel: bool,
     /// The sight's mark. See `ExtractedMesh::reticle`.
     reticle: bool,
+    /// How wide the eye is for looking past this. See `ExtractedMesh::defocus`.
+    defocus: f32,
     vertex_buffer: metal::Buffer,
     index_buffer: metal::Buffer,
     index_count: usize,
@@ -2230,6 +2271,15 @@ const RETAINED_GPU_BUDGET_BYTES: u64 = 32 << 20;
 /// Each one restores the behaviour from before this pass was reordered.
 fn env_off(name: &str) -> bool {
     std::env::var(name).is_ok()
+}
+
+/// `NO_SIGHT_DEFOCUS=1` draws a sight's frame the ordinary solid way.
+///
+/// Read once and cached: unlike the switches above it is asked per mesh, and
+/// an environment lookup there would be the most-called thing in the frame.
+fn sight_defocus_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("NO_SIGHT_DEFOCUS").is_ok())
 }
 
 struct PreparedActor {
@@ -2566,6 +2616,33 @@ impl NativeMetalRenderer {
             ..features
         };
         let (sponza_pipeline, sponza_pipeline_no_msaa) = build_scene_pipelines(features.defines(), false);
+        // The scene shader again, blending so that each look through the
+        // pupil adds rather than replaces. The weight is set per draw with
+        // set_blend_color, so one pipeline covers any sample count. Never
+        // multisampled: the accumulation target is not, and a surface drawn
+        // from two dozen places has already been sampled far better than
+        // multisampling could manage.
+        let sight_accum_pipeline = {
+            let source = format!("{}{SPONZA_SHADER_SOURCE}", features.defines());
+            match device.new_library_with_source(&source, &compile_options) {
+                Ok(library) => {
+                    let vertex_fn = library.get_function("sponza_vertex", None).unwrap();
+                    let fragment_fn = library.get_function("sponza_fragment", None).unwrap();
+                    let descriptor =
+                        build_sponza_descriptor(&vertex_fn, &fragment_fn, 1, true);
+                    let colour = descriptor.color_attachments().object_at(0).unwrap();
+                    colour.set_source_rgb_blend_factor(metal::MTLBlendFactor::BlendColor);
+                    colour.set_source_alpha_blend_factor(metal::MTLBlendFactor::BlendColor);
+                    colour.set_destination_rgb_blend_factor(metal::MTLBlendFactor::One);
+                    colour.set_destination_alpha_blend_factor(metal::MTLBlendFactor::One);
+                    device.new_render_pipeline_state(&descriptor).ok()
+                }
+                Err(err) => {
+                    eprintln!("[native_metal_renderer] sight accumulation shader compile failed: {err}");
+                    None
+                }
+            }
+        };
         // With shadows off the passes that fill the shadow maps are skipped, so
         // sampling them would read stale depth. This variant does not sample
         // them at all, which also drops the per-pixel cost.
@@ -2790,6 +2867,47 @@ impl NativeMetalRenderer {
                 }
             };
 
+        // The same full-screen quad as the blit, laid over the finished
+        // world with premultiplied blending. The accumulation target already
+        // carries colour scaled by coverage, so "one, one minus source
+        // alpha" is the whole composite.
+        let (sight_composite_pipeline, sight_composite_pipeline_no_msaa) =
+            match device.new_library_with_source(BLIT_SHADER_SOURCE, &compile_options) {
+                Ok(library) => {
+                    let vertex_fn = library.get_function("blit_vertex", None).unwrap();
+                    let fragment_fn = library.get_function("blit_fragment", None).unwrap();
+                    let build = |sample_count: u64| {
+                        let descriptor = RenderPipelineDescriptor::new();
+                        descriptor.set_vertex_function(Some(&vertex_fn));
+                        descriptor.set_fragment_function(Some(&fragment_fn));
+                        descriptor.set_raster_sample_count(sample_count);
+                        descriptor.set_depth_attachment_pixel_format(MTLPixelFormat::Depth32Float);
+                        let colour = descriptor.color_attachments().object_at(0).unwrap();
+                        colour.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+                        colour.set_blending_enabled(true);
+                        colour.set_rgb_blend_operation(metal::MTLBlendOperation::Add);
+                        colour.set_alpha_blend_operation(metal::MTLBlendOperation::Add);
+                        colour.set_source_rgb_blend_factor(metal::MTLBlendFactor::One);
+                        colour.set_source_alpha_blend_factor(metal::MTLBlendFactor::One);
+                        colour.set_destination_rgb_blend_factor(
+                            metal::MTLBlendFactor::OneMinusSourceAlpha,
+                        );
+                        colour.set_destination_alpha_blend_factor(
+                            metal::MTLBlendFactor::OneMinusSourceAlpha,
+                        );
+                        descriptor
+                    };
+                    (
+                        device.new_render_pipeline_state(&build(MSAA_SAMPLE_COUNT)).ok(),
+                        device.new_render_pipeline_state(&build(1)).ok(),
+                    )
+                }
+                Err(err) => {
+                    eprintln!("[native_metal_renderer] sight composite shader compile failed: {err}");
+                    (None, None)
+                }
+            };
+
         let blit_pipeline = match device.new_library_with_source(BLIT_SHADER_SOURCE, &compile_options) {
             Ok(library) => {
                 let vertex_fn = library.get_function("blit_vertex", None).unwrap();
@@ -2882,6 +3000,7 @@ impl NativeMetalRenderer {
             queue,
             sponza_pipeline,
             sponza_pipeline_no_msaa,
+            sight_accum_pipeline,
             sponza_blend_pipeline,
             sponza_blend_pipeline_no_msaa,
             sponza_blend_pipeline_normal,
@@ -2910,6 +3029,11 @@ impl NativeMetalRenderer {
             render_resolution_scale: 1.0,
             scene_color_size: (0, 0),
             scene_color_texture,
+            sight_accum_texture: None,
+            sight_accum_depth: None,
+            sight_accum_size: (0, 0),
+            sight_composite_pipeline,
+            sight_composite_pipeline_no_msaa,
             blit_pipeline,
             blit_vertex_buffer,
             camera_position: [0.0, 2.5, 2.0],
@@ -3117,6 +3241,14 @@ impl NativeMetalRenderer {
         // The scope pass leaves the weapon out; every other pass leaves the
         // reticle out. Both are render layers the windowed build has and the
         // snapshot had no way to express until now.
+        //
+        // True while drawing the sight's frame on its own, from one point
+        // across the pupil, into the accumulation target. It draws nothing
+        // else: the world behind the frame is already on screen, and what is
+        // being measured here is only how much of the opening the frame
+        // blocks. False is the ordinary frame, which leaves those meshes out
+        // for the same reason -- they are composited afterwards instead.
+        defocus_pass: bool,
     ) {
         // Set aside by the opaque walk and the skinned pass, drawn once the
         // world is down. Out here because setting aside and drawing are two
@@ -3144,6 +3276,14 @@ impl NativeMetalRenderer {
             (false, false) => self.sponza_pipeline_no_shadows_flat_normal_no_msaa.as_ref(),
         }
         .or(sponza_pipeline);
+        // One pipeline for the whole of the defocus pass: it draws one small
+        // object, so there is nothing for the flat-normal split to save, and
+        // the blending is the entire reason this pass exists.
+        let (sponza_pipeline, sponza_pipeline_flat_normal) = if defocus_pass {
+            (self.sight_accum_pipeline.as_ref(), self.sight_accum_pipeline.as_ref())
+        } else {
+            (sponza_pipeline, sponza_pipeline_flat_normal)
+        };
         let sponza_blend_pipeline = if msaa_enabled {
             self.sponza_blend_pipeline.as_ref()
         } else {
@@ -3272,6 +3412,13 @@ impl NativeMetalRenderer {
                 .filter_map(|slot| meshes.get(*slot).and_then(|m| m.as_ref()))
                 .filter(|m| !m.is_blend && draws_in_view(m, &planes))
             {
+                // Conditioned on the pipeline existing: without it nothing
+                // would draw these at all, and a sight that silently vanished
+                // because a shader failed to compile is a worse failure than
+                // one that is merely solid.
+                if (m.defocus > 0.0 && self.sight_accum_pipeline.is_some()) != defocus_pass {
+                    continue;
+                }
                 if clipping_marks && m.reticle {
                     marks.push(m);
                     continue;
@@ -3385,6 +3532,10 @@ impl NativeMetalRenderer {
         };
 
         for (actor, prepared) in extracted.iter().zip(prepared) {
+            // Nothing skinned is a sight's frame.
+            if defocus_pass {
+                break;
+            }
             if !actor_in_view(actor, &planes) {
                 continue;
             }
@@ -3416,6 +3567,7 @@ impl NativeMetalRenderer {
                 .iter()
                 .filter_map(|slot| meshes.get(*slot).and_then(|m| m.as_ref()))
                 .filter(|m| draws_in_view(m, &planes))
+                .filter(|m| (m.defocus > 0.0 && self.sight_accum_pipeline.is_some()) == defocus_pass)
                 .collect();
             blended.sort_by(|a, b| dist_sq(b).total_cmp(&dist_sq(a)));
             if !blended.is_empty() {
@@ -3831,6 +3983,51 @@ impl NativeMetalRenderer {
         self.shadow_quality = quality;
     }
 
+    /// Where the sight's frame is added up, and the depth each point across
+    /// the pupil sorts itself with.
+    fn ensure_sight_accum(&mut self, width: u64, height: u64) -> (metal::Texture, metal::Texture) {
+        if self.sight_accum_size != (width, height) {
+            let descriptor = metal::TextureDescriptor::new();
+            descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+            descriptor.set_width(width);
+            descriptor.set_height(height);
+            descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+            descriptor.set_usage(
+                metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead,
+            );
+            self.sight_accum_texture = Some(self.device.new_texture(&descriptor));
+
+            let depth = metal::TextureDescriptor::new();
+            depth.set_pixel_format(MTLPixelFormat::Depth32Float);
+            depth.set_width(width);
+            depth.set_height(height);
+            depth.set_storage_mode(metal::MTLStorageMode::Private);
+            depth.set_usage(metal::MTLTextureUsage::RenderTarget);
+            self.sight_accum_depth = Some(self.device.new_texture(&depth));
+            self.sight_accum_size = (width, height);
+        }
+        (
+            self.sight_accum_texture.clone().unwrap(),
+            self.sight_accum_depth.clone().unwrap(),
+        )
+    }
+
+    /// Where on the pupil the n-th look through it is taken from.
+    ///
+    /// A sunflower spiral: every point lands on a different radius and a
+    /// different bearing, so no two of them share an edge of the frame and
+    /// the result fades rather than stepping. Returned in the camera's own
+    /// across-and-up axes, in metres.
+    fn pupil_offset(n: usize, count: usize, pupil: f32) -> (f32, f32) {
+        const GOLDEN: f32 = 2.399_963_2; // radians, the golden angle
+        let t = (n as f32 + 0.5) / count as f32;
+        // sqrt, not t: equal area per sample, or the middle of the pupil is
+        // weighted far too heavily and the edges barely count.
+        let radius = pupil * 0.5 * t.sqrt();
+        let angle = n as f32 * GOLDEN;
+        (radius * angle.cos(), radius * angle.sin())
+    }
+
     fn ensure_scene_color_texture(&mut self, width: u64, height: u64) -> metal::Texture {
         if (width, height) == self.scene_color_size {
             return self.scene_color_texture.clone();
@@ -4030,6 +4227,19 @@ impl NativeMetalRenderer {
         timings.render_size = (render_width, render_height);
         timings.skipped_blit = skip_blit;
         let offscreen = (!skip_blit).then(|| self.ensure_scene_color_texture(render_width, render_height));
+        // Claimed before the drawable is taken, which holds a borrow of self
+        // for the rest of the frame.
+        // How far the pupil has opened, as the widest any mesh asks for. The
+        // host ramps it with the aim, so this is 0 until the eye comes behind
+        // the glass and nothing below is allocated or drawn.
+        let pupil_fraction = self
+            .real_game_draws
+            .iter()
+            .flatten()
+            .map(|m| m.defocus)
+            .fold(0.0f32, f32::max);
+        let sight_accum =
+            (pupil_fraction > 0.0).then(|| self.ensure_sight_accum(render_width, render_height));
         // next_drawable blocks until the display hands one back, so this is
         // where "the GPU or the refresh rate is the limit" shows up — keep it
         // out of the encode numbers.
@@ -4189,6 +4399,12 @@ impl NativeMetalRenderer {
             let draw = RealGameMeshDraw {
                 viewmodel: mesh.viewmodel,
                 reticle: mesh.reticle,
+                // Zeroed here rather than where it is read, so that every
+                // place asking "is this defocused" gets the same answer. The
+                // ordinary pass skips these meshes on the strength of this
+                // flag, so a switch that turned off only the accumulation
+                // would not make the frame solid -- it would delete it.
+                defocus: if sight_defocus_disabled() { 0.0 } else { mesh.defocus },
                 vertex_buffer,
                 index_buffer,
                 index_count,
@@ -4479,6 +4695,83 @@ impl NativeMetalRenderer {
         depth_attachment.set_store_action(MTLStoreAction::DontCare);
         depth_attachment.set_clear_depth(1.0);
 
+        // The sight's frame, looked at from two dozen points across the pupil
+        // and added up. Each look is its own pass because each needs its own
+        // depth -- the near face of the frame has to win within a look -- while
+        // the colour has to survive from one to the next.
+        //
+        // The pupil is a disc perpendicular to the view, and every look is
+        // aimed back at the same point on the focal plane, so what is in focus
+        // stays put and what is not spreads. The frame is 5cm away and the
+        // focus is 30m, so the frame spreads enormously: thin parts of it are
+        // caught by a handful of the looks and end up barely there, thick
+        // parts are caught by all of them and stay solid. That difference is
+        // the whole effect, and it falls out of the arithmetic rather than
+        // being shaped by hand.
+        if let Some((accum_colour, accum_depth)) = sight_accum.clone() {
+            let eye = bevy::math::Vec3::from_array(self.camera_position);
+            let forward = bevy::math::Vec3::from_array(look_dir).normalize_or_zero();
+            let world_up = bevy::math::Vec3::from_array(up).normalize_or_zero();
+            let across = forward.cross(world_up).normalize_or_zero();
+            let rise = across.cross(forward).normalize_or_zero();
+            let focus = eye + forward * SIGHT_FOCUS_METRES;
+            let weight = 1.0 / SIGHT_PUPIL_SAMPLES as f32;
+            // One buffer, many encoders. Each look needs its own pass because
+            // each needs its own depth, but a command buffer apiece was paying
+            // the submission cost four dozen times for one small object.
+            let accum_buffer = self.queue.new_command_buffer();
+
+            for sample in 0..SIGHT_PUPIL_SAMPLES {
+                let (dx, dy) = Self::pupil_offset(
+                    sample,
+                    SIGHT_PUPIL_SAMPLES,
+                    SIGHT_PUPIL_METRES * pupil_fraction,
+                );
+                let from = eye + across * dx + rise * dy;
+                let jittered = mat_mul(
+                    perspective(self.real_game_fov, aspect, 0.05, far),
+                    look_at(from.to_array(), focus.to_array(), up),
+                );
+
+                let descriptor = RenderPassDescriptor::new();
+                let colour = descriptor.color_attachments().object_at(0).unwrap();
+                colour.set_texture(Some(&accum_colour));
+                // Cleared once, then kept: the sum is what is being built.
+                colour.set_load_action(if sample == 0 {
+                    MTLLoadAction::Clear
+                } else {
+                    MTLLoadAction::Load
+                });
+                colour.set_store_action(MTLStoreAction::Store);
+                colour.set_clear_color(metal::MTLClearColor::new(0.0, 0.0, 0.0, 0.0));
+                let depth = descriptor.depth_attachment().unwrap();
+                depth.set_texture(Some(&accum_depth));
+                depth.set_load_action(MTLLoadAction::Clear);
+                depth.set_store_action(MTLStoreAction::DontCare);
+                depth.set_clear_depth(1.0);
+
+                let accum_encoder = accum_buffer.new_render_command_encoder(descriptor);
+                accum_encoder.set_depth_stencil_state(&self.depth_state);
+                accum_encoder.set_blend_color(weight, weight, weight, weight);
+                self.draw_scene(
+                    accum_encoder,
+                    jittered,
+                    light,
+                    &extracted,
+                    &prepared,
+                    now,
+                    real_game_meshes_opt,
+                    false,
+                    light_view_projection,
+                    point_light_view_projection,
+                    from.to_array(),
+                    true,
+                );
+                accum_encoder.end_encoding();
+            }
+            accum_buffer.commit();
+        }
+
         timings.prepasses_ms = passes_start.elapsed().as_secs_f32() * 1000.0;
         let scene_start = std::time::Instant::now();
         let command_buffer = self.queue.new_command_buffer();
@@ -4496,7 +4789,27 @@ impl NativeMetalRenderer {
             light_view_projection,
             point_light_view_projection,
             self.camera_position,
+            false,
         );
+
+        // The frame, laid over the world it did not quite hide. Premultiplied,
+        // because the accumulation already scaled colour by coverage.
+        if let Some((accum_colour, _)) = sight_accum {
+            let pipeline = if msaa_enabled {
+                self.sight_composite_pipeline.as_ref()
+            } else {
+                self.sight_composite_pipeline_no_msaa.as_ref()
+            };
+            if let Some(pipeline) = pipeline {
+                encoder.set_render_pipeline_state(pipeline);
+                encoder.set_depth_stencil_state(&self.ui_depth_state);
+                encoder.set_cull_mode(metal::MTLCullMode::None);
+                encoder.set_vertex_buffer(0, Some(&self.blit_vertex_buffer), 0);
+                encoder.set_fragment_texture(0, Some(&accum_colour));
+                encoder.set_fragment_sampler_state(0, Some(&self.sponza_sampler));
+                encoder.draw_primitives(MTLPrimitiveType::Triangle, 0, 6);
+            }
+        }
 
 
         let ui_pipeline_ref = if msaa_enabled { &self.ui_pipeline } else { &self.ui_pipeline_no_msaa };

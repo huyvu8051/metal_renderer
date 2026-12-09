@@ -77,6 +77,31 @@ pub struct ExtractedMesh {
     /// be behind the tube wall.
     pub reticle: bool,
 
+    /// How wide the eye is, in metres, for the purpose of looking *past* this
+    /// surface. Zero draws it the ordinary way.
+    ///
+    /// What a shooter sees looking through a holographic sight: the frame
+    /// around the glass half disappears, and the thin parts of it disappear
+    /// completely while the thick body below stays. That is not blur and it
+    /// is not two eyes -- a single camera lens does it, which is the proof
+    /// that one viewpoint is enough. It is the aperture. The frame sits a few
+    /// centimetres from a pupil several millimetres wide, so it covers only
+    /// part of that opening, and light from the target reaches the back of
+    /// the eye by going around it. Cover a tenth of the opening and nine
+    /// tenths of the target still arrives: the frame reads as one tenth
+    /// present.
+    ///
+    /// Which is why fading it by one number, or by the angle its surface
+    /// faces, both looked wrong. Neither is what governs this. What governs
+    /// it is how much of the opening the thing blocks, and that depends on
+    /// how thick it is -- so the renderer does not approximate it with a
+    /// curve. It draws the surface once from each of a ring of points across
+    /// the opening and adds the results up, which is the integral itself.
+    ///
+    /// Set by the host through `store_extracted_mesh`'s `decorate`: which
+    /// meshes are a sight's frame is the game's business, not this crate's.
+    pub defocus: f32,
+
     pub is_blend: bool,
     pub mesh_id: AssetId<Mesh>,
 }
