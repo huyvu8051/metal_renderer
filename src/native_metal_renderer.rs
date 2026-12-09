@@ -1269,6 +1269,51 @@ const SIGHT_FOCUS_METRES: f32 = 30.0;
 /// spiral rather than a grid so no two of them line up along an edge.
 const SIGHT_PUPIL_SAMPLES: usize = 48;
 
+/// How the looks through the pupil are encoded. `SIGHT_ACCUM=passes|sliced`.
+///
+/// `passes` gives each look its own render pass, which is the obvious way and
+/// is what this started as. Measured: 0.19ms of its 0.34ms is Metal creating
+/// 48 encoders, 4us apiece, before anything is drawn. The drawing itself is
+/// 0.01ms.
+///
+/// `sliced` puts all of them in one pass. What forced them apart was depth --
+/// within a look the near face of the frame must beat the far one, and on a
+/// shared buffer the second look would lose to the first. Giving each look a
+/// slice of the depth range of its own, look `i` into `[i/N, (i+1)/N]`,
+/// removes the conflict: a look only ever tests against itself. Drawn far
+/// slice first, so each nearer one passes over what is already down.
+///
+/// No tiles, no extra memory, no resolve pass. The same target as before with
+/// one more matrix on each look's projection.
+///
+/// A third way -- spreading the looks over several frames and keeping the
+/// target between them -- was built and measured at 0.09ms, then taken out
+/// again. See SIGHT_DEFOCUS.md: an 8-bit target drifts under repeated
+/// multiply-accumulate, and weighting the sum exponentially biases it towards
+/// whichever looks are newest, which cycles with the phase. Both are fixable
+/// and neither is worth 0.06ms.
+fn sight_accum_sliced() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("SIGHT_ACCUM").map(|v| v.trim() != "passes").unwrap_or(true)
+    })
+}
+
+/// Squashes clip-space z into slice `i` of `n`, leaving x and y alone.
+///
+/// Column-major like everything else here: the z row takes its scale from
+/// `[2][2]` and its offset against w from `[3][2]`.
+fn depth_slice(i: usize, n: usize) -> [[f32; 4]; 4] {
+    let scale = 1.0 / n as f32;
+    let offset = i as f32 / n as f32;
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, scale, 0.0],
+        [0.0, 0.0, offset, 1.0],
+    ]
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct BlitVertex {
@@ -4755,30 +4800,60 @@ impl NativeMetalRenderer {
             accum_depth_attachment.set_store_action(MTLStoreAction::DontCare);
             accum_depth_attachment.set_clear_depth(1.0);
 
-            for sample in 0..SIGHT_PUPIL_SAMPLES {
+            let projection = perspective(self.real_game_fov, aspect, 0.05, far);
+            let sliced = sight_accum_sliced();
+
+            // Far slice first when they share a depth buffer, so each nearer
+            // look passes over what is already down. Order does not matter
+            // when every look has a buffer to itself.
+            let order: Vec<usize> = if sliced {
+                (0..SIGHT_PUPIL_SAMPLES).rev().collect()
+            } else {
+                (0..SIGHT_PUPIL_SAMPLES).collect()
+            };
+
+            let shared = sliced.then(|| {
+                accum_colour_attachment.set_load_action(MTLLoadAction::Clear);
+                let encoder = accum_buffer.new_render_command_encoder(&accum_descriptor);
+                encoder.set_depth_stencil_state(&self.depth_state);
+                encoder.set_blend_color(weight, weight, weight, weight);
+                encoder.to_owned()
+            });
+
+            for (drawn, sample) in order.into_iter().enumerate() {
                 let (dx, dy) = Self::pupil_offset(
                     sample,
                     SIGHT_PUPIL_SAMPLES,
                     SIGHT_PUPIL_METRES * pupil_fraction,
                 );
                 let from = eye + across * dx + rise * dy;
-                let jittered = mat_mul(
-                    perspective(self.real_game_fov, aspect, 0.05, far),
-                    look_at(from.to_array(), focus.to_array(), up),
-                );
+                let mut jittered =
+                    mat_mul(projection, look_at(from.to_array(), focus.to_array(), up));
+                if sliced {
+                    jittered = mat_mul(depth_slice(sample, SIGHT_PUPIL_SAMPLES), jittered);
+                }
 
-                // Cleared once, then kept: the sum is what is being built.
-                // Everything else about this descriptor is the same for all
-                // 48, so it is built once outside and only this is touched.
-                accum_colour_attachment.set_load_action(if sample == 0 {
-                    MTLLoadAction::Clear
-                } else {
-                    MTLLoadAction::Load
-                });
+                let owned;
+                let accum_encoder = match shared.as_deref() {
+                    Some(encoder) => encoder,
+                    None => {
+                        // Cleared on the first look, then kept: the sum is
+                        // what is being built. Everything else about this
+                        // descriptor is the same for all of them.
+                        accum_colour_attachment.set_load_action(if drawn == 0 {
+                            MTLLoadAction::Clear
+                        } else {
+                            MTLLoadAction::Load
+                        });
+                        owned = accum_buffer
+                            .new_render_command_encoder(&accum_descriptor)
+                            .to_owned();
+                        owned.set_depth_stencil_state(&self.depth_state);
+                        owned.set_blend_color(weight, weight, weight, weight);
+                        &owned
+                    }
+                };
 
-                let accum_encoder = accum_buffer.new_render_command_encoder(&accum_descriptor);
-                accum_encoder.set_depth_stencil_state(&self.depth_state);
-                accum_encoder.set_blend_color(weight, weight, weight, weight);
                 self.draw_scene(
                     accum_encoder,
                     jittered,
@@ -4793,7 +4868,12 @@ impl NativeMetalRenderer {
                     from.to_array(),
                     true,
                 );
-                accum_encoder.end_encoding();
+                if shared.is_none() {
+                    accum_encoder.end_encoding();
+                }
+            }
+            if let Some(encoder) = shared.as_deref() {
+                encoder.end_encoding();
             }
             accum_buffer.commit();
         }
