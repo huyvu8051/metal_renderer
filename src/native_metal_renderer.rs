@@ -1243,17 +1243,19 @@ fragment float4 blit_fragment(BlitVertexOut in [[stage_in]],
 
 /// How wide the eye is taken to be while looking through a sight, in metres.
 ///
-/// A human pupil opens to about 5mm in the dark and closes to 2mm in
-/// sunlight. The reference photographs were taken through a camera lens,
-/// whose opening is wider than either -- but the effect in them is *less*
-/// complete than a wide pupil gives here, because the sight fills far less of
-/// their frame than it does of a shouldered weapon's.
+/// Wider than a real one, on purpose. A human pupil opens to about 5mm in the
+/// dark, and 8mm was measured to land almost exactly on the reference
+/// photographs: the hood and the frame give way, the body underneath stays as
+/// a soft mass.
 ///
-/// 8mm is where the two agree: the hood and the frame around the glass give
-/// way, and the body underneath stays as a soft mass, which is what the
-/// photographs show. 18mm dissolved the body too, and a sight with no body
-/// left reads as a bug rather than as an eye looking past something.
-const SIGHT_PUPIL_METRES: f32 = 0.008;
+/// 18mm goes past that and takes the body with it. That is further from the
+/// photograph and it is what the game uses, because the photograph is a still
+/// of a sight held at arm's length and the game is a weapon at the shoulder
+/// filling a third of the screen. At 8mm what is left still reads as a lump
+/// of plastic between the player and the target; at 18mm the eye is simply
+/// through it, which is what the sight is for. Chosen by looking, which is
+/// the only way this particular number can be chosen.
+const SIGHT_PUPIL_METRES: f32 = 0.018;
 
 /// Where the eye is focused while looking through a sight. Far enough away
 /// that everything on the weapon is hopelessly out of it, which is the whole
