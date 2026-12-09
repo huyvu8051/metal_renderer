@@ -1619,7 +1619,6 @@ pub struct NativeMetalRenderer {
     ui_pipeline: Option<RenderPipelineState>,
     ui_pipeline_no_msaa: Option<RenderPipelineState>,
     ui_sampler: metal::SamplerState,
-    sight_sampler: metal::SamplerState,
     font_atlas_texture: metal::Texture,
 
 
@@ -2993,16 +2992,6 @@ impl NativeMetalRenderer {
         ui_sampler_descriptor.set_address_mode_s(metal::MTLSamplerAddressMode::ClampToEdge);
         ui_sampler_descriptor.set_address_mode_t(metal::MTLSamplerAddressMode::ClampToEdge);
         let ui_sampler = device.new_sampler(&ui_sampler_descriptor);
-        // Linear like the scene's, clamped unlike it. The accumulation is read
-        // back magnified, so it has to interpolate; and it is read with uvs
-        // that reach exactly 0 and 1, where repeat addressing would fetch the
-        // far edge of the texture across the seam.
-        let sight_sampler_descriptor = metal::SamplerDescriptor::new();
-        sight_sampler_descriptor.set_min_filter(metal::MTLSamplerMinMagFilter::Linear);
-        sight_sampler_descriptor.set_mag_filter(metal::MTLSamplerMinMagFilter::Linear);
-        sight_sampler_descriptor.set_address_mode_s(metal::MTLSamplerAddressMode::ClampToEdge);
-        sight_sampler_descriptor.set_address_mode_t(metal::MTLSamplerAddressMode::ClampToEdge);
-        let sight_sampler = device.new_sampler(&sight_sampler_descriptor);
         let font_atlas_texture = build_font_atlas(&device);
         let joint_ring = JointRing::new(&device, 1 << 20);
 
@@ -3042,7 +3031,6 @@ impl NativeMetalRenderer {
             render_resolution_scale: 1.0,
             scene_color_size: (0, 0),
             scene_color_texture,
-            sight_sampler,
             sight_accum_texture: None,
             sight_accum_depth: None,
             sight_accum_size: (0, 0),
@@ -4252,25 +4240,8 @@ impl NativeMetalRenderer {
             .flatten()
             .map(|m| m.defocus)
             .fold(0.0f32, f32::max);
-        // Half resolution each way, a quarter of the pixels. What this target
-        // holds is a surface smeared across nine degrees, so it has no detail
-        // at the screen's own scale to lose -- and the jitter that smears it
-        // doubles as supersampling, so the edges of the frame come back
-        // cleaner here than one look at full resolution would give them.
-        //
-        // Worth it for the memory: at retina this is 13MB of colour and depth
-        // where full resolution was 54MB.
-        //
-        // It buys no CPU time, which was measured rather than assumed -- the
-        // encode stayed at 0.62ms. That cost is 48 render encoders and the
-        // walk over the mesh list inside each, none of which cares how many
-        // pixels come out the end. Anyone trying to make this cheaper should
-        // go after the number of passes, not their size: one layered pass
-        // into a 48-slice array would collapse the encoders, at the price of
-        // a depth slice each.
-        let sight_accum = (pupil_fraction > 0.0).then(|| {
-            self.ensure_sight_accum((render_width / 2).max(1), (render_height / 2).max(1))
-        });
+        let sight_accum =
+            (pupil_fraction > 0.0).then(|| self.ensure_sight_accum(render_width, render_height));
         // next_drawable blocks until the display hands one back, so this is
         // where "the GPU or the refresh rate is the limit" shows up — keep it
         // out of the encode numbers.
@@ -4837,7 +4808,7 @@ impl NativeMetalRenderer {
                 encoder.set_cull_mode(metal::MTLCullMode::None);
                 encoder.set_vertex_buffer(0, Some(&self.blit_vertex_buffer), 0);
                 encoder.set_fragment_texture(0, Some(&accum_colour));
-                encoder.set_fragment_sampler_state(0, Some(&self.sight_sampler));
+                encoder.set_fragment_sampler_state(0, Some(&self.sponza_sampler));
                 encoder.draw_primitives(MTLPrimitiveType::Triangle, 0, 6);
             }
         }
