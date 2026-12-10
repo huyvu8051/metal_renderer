@@ -2662,6 +2662,8 @@ impl NativeMetalRenderer {
                     let descriptor =
                         build_sponza_descriptor(&vertex_fn, &fragment_fn, 1, true);
                     let colour = descriptor.color_attachments().object_at(0).unwrap();
+                    // Must match the target it writes into.
+                    colour.set_pixel_format(MTLPixelFormat::RGBA16Float);
                     colour.set_source_rgb_blend_factor(metal::MTLBlendFactor::BlendColor);
                     colour.set_source_alpha_blend_factor(metal::MTLBlendFactor::BlendColor);
                     colour.set_destination_rgb_blend_factor(metal::MTLBlendFactor::One);
@@ -4033,7 +4035,16 @@ impl NativeMetalRenderer {
     fn ensure_sight_accum(&mut self, width: u64, height: u64) -> (metal::Texture, metal::Texture) {
         if self.sight_accum_size != (width, height) {
             let descriptor = metal::TextureDescriptor::new();
-            descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+            // Sixteen-bit float, not the screen's eight-bit.
+            //
+            // The sum is built out of 48 additions of one forty-eighth, and
+            // in eight bits each of those rounds on the way into the texture.
+            // The error is systematic and always downward: a surface that
+            // should come out fully opaque arrives at about 0.95, so the
+            // whole weapon reads slightly see-through before any of the blur
+            // is accounted for. Measured by dropping to two looks, where the
+            // weight divides exactly and the error falls with it.
+            descriptor.set_pixel_format(MTLPixelFormat::RGBA16Float);
             descriptor.set_width(width);
             descriptor.set_height(height);
             descriptor.set_storage_mode(metal::MTLStorageMode::Private);
