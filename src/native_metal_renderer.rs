@@ -1248,6 +1248,9 @@ fragment float4 blit_fragment(BlitVertexOut in [[stage_in]],
 /// spiral rather than a grid so no two of them line up along an edge.
 const SIGHT_PUPIL_SAMPLES: usize = 48;
 
+/// How much smaller the accumulation target is than the screen, each way.
+const SIGHT_ACCUM_DIVISOR: u64 = 2;
+
 /// How the looks through the pupil are encoded. `SIGHT_ACCUM=passes|sliced`.
 ///
 /// `passes` gives each look its own render pass, which is the obvious way and
@@ -4285,8 +4288,17 @@ impl NativeMetalRenderer {
             .fold((0.0f32, 0.0f32), |widest, m| {
                 if m.defocus > widest.0 { (m.defocus, m.focus) } else { widest }
             });
-        let sight_accum = (pupil_metres > 0.0 && focus_metres > 0.0)
-            .then(|| self.ensure_sight_accum(render_width, render_height));
+        // A quarter of the pixels each way. What this holds is a surface
+        // smeared across several degrees, so there is no detail at the
+        // screen's scale to lose -- and now that the whole weapon goes
+        // through it the pass is fragment-bound, where before it was the
+        // encoders and resolution bought nothing.
+        let sight_accum = (pupil_metres > 0.0 && focus_metres > 0.0).then(|| {
+            self.ensure_sight_accum(
+                (render_width / SIGHT_ACCUM_DIVISOR).max(1),
+                (render_height / SIGHT_ACCUM_DIVISOR).max(1),
+            )
+        });
         // next_drawable blocks until the display hands one back, so this is
         // where "the GPU or the refresh rate is the limit" shows up — keep it
         // out of the encode numbers.
