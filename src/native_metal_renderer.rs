@@ -1241,27 +1241,6 @@ fragment float4 blit_fragment(BlitVertexOut in [[stage_in]],
 }
 "#;
 
-/// How wide the eye is taken to be while looking through a sight, in metres.
-///
-/// Wider than a real one, on purpose. A human pupil opens to about 5mm in the
-/// dark, and 8mm was measured to land almost exactly on the reference
-/// photographs: the hood and the frame give way, the body underneath stays as
-/// a soft mass.
-///
-/// 18mm goes past that and takes the body with it. That is further from the
-/// photograph and it is what the game uses, because the photograph is a still
-/// of a sight held at arm's length and the game is a weapon at the shoulder
-/// filling a third of the screen. At 8mm what is left still reads as a lump
-/// of plastic between the player and the target; at 18mm the eye is simply
-/// through it, which is what the sight is for. Chosen by looking, which is
-/// the only way this particular number can be chosen.
-const SIGHT_PUPIL_METRES: f32 = 0.018;
-
-/// Where the eye is focused while looking through a sight. Far enough away
-/// that everything on the weapon is hopelessly out of it, which is the whole
-/// point -- a shooter looks at what is being shot, not at the glass.
-const SIGHT_FOCUS_METRES: f32 = 30.0;
-
 /// How many points across the pupil the frame is drawn from.
 ///
 /// This is the sample count of an integral, so too few shows up as banding --
@@ -2268,6 +2247,8 @@ struct RealGameMeshDraw {
     reticle: bool,
     /// How wide the eye is for looking past this. See `ExtractedMesh::defocus`.
     defocus: f32,
+    /// Where the eye is focused. See `ExtractedMesh::focus`.
+    focus: f32,
     vertex_buffer: metal::Buffer,
     index_buffer: metal::Buffer,
     index_count: usize,
@@ -3296,6 +3277,14 @@ impl NativeMetalRenderer {
         // blocks. False is the ordinary frame, which leaves those meshes out
         // for the same reason -- they are composited afterwards instead.
         defocus_pass: bool,
+        // Which slots to walk, when the caller wants fewer than all of them.
+        //
+        // Slots index `real_game_meshes`, so this cannot be replaced by
+        // handing over a shorter list: the order is built against the whole
+        // of it and cached, and a short list makes every index past its end
+        // miss. That is exactly what it did -- silently, and only for weapons
+        // whose frame did not happen to land on slot zero.
+        order_override: Option<&[usize]>,
     ) {
         // Set aside by the opaque walk and the skinned pass, drawn once the
         // world is down. Out here because setting aside and drawing are two
@@ -3445,7 +3434,13 @@ impl NativeMetalRenderer {
             // the binds above it can be skipped.
             let slot_order: Vec<usize> = (0..meshes.len()).collect();
             let order: &[usize] =
-                if env_off("NO_OPAQUE_SORT") { &slot_order } else { &self.opaque_order };
+                if let Some(order) = order_override {
+                    order
+                } else if env_off("NO_OPAQUE_SORT") {
+                    &slot_order
+                } else {
+                    &self.opaque_order
+                };
             // The whole weapon layer waits while a sight with a tube is
             // fitted: the gun, what is clamped to it, the arms and the sight
             // itself. All of it stands between the eye and the picture.
@@ -4276,17 +4271,22 @@ impl NativeMetalRenderer {
         let offscreen = (!skip_blit).then(|| self.ensure_scene_color_texture(render_width, render_height));
         // Claimed before the drawable is taken, which holds a borrow of self
         // for the rest of the frame.
-        // How far the pupil has opened, as the widest any mesh asks for. The
-        // host ramps it with the aim, so this is 0 until the eye comes behind
-        // the glass and nothing below is allocated or drawn.
-        let pupil_fraction = self
+        // How wide the eye is open and where it is looking, as asked for by
+        // whichever surface wants to be looked past. Only one sight can be at
+        // the eye at a time, so the widest request is the request.
+        //
+        // The host ramps the width with the aim, so this is 0 until the eye
+        // comes behind the sight and nothing below is allocated or drawn.
+        let (pupil_metres, focus_metres) = self
             .real_game_draws
             .iter()
             .flatten()
-            .map(|m| m.defocus)
-            .fold(0.0f32, f32::max);
-        let sight_accum =
-            (pupil_fraction > 0.0).then(|| self.ensure_sight_accum(render_width, render_height));
+            .filter(|m| m.defocus > 0.0)
+            .fold((0.0f32, 0.0f32), |widest, m| {
+                if m.defocus > widest.0 { (m.defocus, m.focus) } else { widest }
+            });
+        let sight_accum = (pupil_metres > 0.0 && focus_metres > 0.0)
+            .then(|| self.ensure_sight_accum(render_width, render_height));
         // next_drawable blocks until the display hands one back, so this is
         // where "the GPU or the refresh rate is the limit" shows up — keep it
         // out of the encode numbers.
@@ -4452,6 +4452,7 @@ impl NativeMetalRenderer {
                 // flag, so a switch that turned off only the accumulation
                 // would not make the frame solid -- it would delete it.
                 defocus: if sight_defocus_disabled() { 0.0 } else { mesh.defocus },
+                focus: mesh.focus,
                 vertex_buffer,
                 index_buffer,
                 index_count,
@@ -4761,9 +4762,9 @@ impl NativeMetalRenderer {
             let world_up = bevy::math::Vec3::from_array(up).normalize_or_zero();
             let across = forward.cross(world_up).normalize_or_zero();
             let rise = across.cross(forward).normalize_or_zero();
-            let focus = eye + forward * SIGHT_FOCUS_METRES;
+            let focus = eye + forward * focus_metres;
             let weight = 1.0 / SIGHT_PUPIL_SAMPLES as f32;
-            // The frame's own meshes, pulled out once.
+            // The frame's own slots, pulled out once.
             //
             // draw_scene builds a texture-grouped draw order before it draws
             // anything, which means a hash map and a sort over every mesh in
@@ -4774,11 +4775,16 @@ impl NativeMetalRenderer {
             // The slice it gets is shorter than the one blend_slots indexes
             // into, so those lookups miss and the blended meshes sit the pass
             // out, which is what the defocus gate wanted anyway.
-            let housing: Vec<Option<RealGameMeshDraw>> = self
-                .real_game_draws
+            let housing: Vec<usize> = self
+                .opaque_order
                 .iter()
-                .filter(|m| m.as_ref().is_some_and(|m| m.defocus > 0.0))
-                .cloned()
+                .copied()
+                .filter(|slot| {
+                    self.real_game_draws
+                        .get(*slot)
+                        .and_then(|m| m.as_ref())
+                        .is_some_and(|m| m.defocus > 0.0)
+                })
                 .collect();
             // One buffer, many encoders. Each look needs its own pass because
             // each needs its own depth, but a command buffer apiece was paying
@@ -4821,11 +4827,7 @@ impl NativeMetalRenderer {
             });
 
             for (drawn, sample) in order.into_iter().enumerate() {
-                let (dx, dy) = Self::pupil_offset(
-                    sample,
-                    SIGHT_PUPIL_SAMPLES,
-                    SIGHT_PUPIL_METRES * pupil_fraction,
-                );
+                let (dx, dy) = Self::pupil_offset(sample, SIGHT_PUPIL_SAMPLES, pupil_metres);
                 let from = eye + across * dx + rise * dy;
                 let mut jittered =
                     mat_mul(projection, look_at(from.to_array(), focus.to_array(), up));
@@ -4861,12 +4863,13 @@ impl NativeMetalRenderer {
                     &extracted,
                     &prepared,
                     now,
-                    Some(housing.as_slice()),
+                    real_game_meshes_opt,
                     false,
                     light_view_projection,
                     point_light_view_projection,
                     from.to_array(),
                     true,
+                    Some(housing.as_slice()),
                 );
                 if shared.is_none() {
                     accum_encoder.end_encoding();
@@ -4896,6 +4899,7 @@ impl NativeMetalRenderer {
             point_light_view_projection,
             self.camera_position,
             false,
+            None,
         );
 
         // The frame, laid over the world it did not quite hide. Premultiplied,

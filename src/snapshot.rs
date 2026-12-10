@@ -102,6 +102,18 @@ pub struct ExtractedMesh {
     /// meshes are a sight's frame is the game's business, not this crate's.
     pub defocus: f32,
 
+    /// Where the eye is focused while looking past it, in metres.
+    ///
+    /// Per sight rather than one number for the game, because the two cases
+    /// are nothing alike. Through a holographic the eye is on the target and
+    /// everything on the weapon is hopelessly out of focus. Down irons the
+    /// eye is on the *front post*, half a metre away, and what falls out of
+    /// focus is the rear notch a hand's breadth from the eye -- which is the
+    /// whole of the doctrine for shooting irons, and the reason the notch
+    /// reads as wider than it is: blurring eats the metal around the gap, so
+    /// the gap opens.
+    pub focus: f32,
+
     pub is_blend: bool,
     pub mesh_id: AssetId<Mesh>,
 }

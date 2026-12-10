@@ -317,6 +317,7 @@ pub fn extract_one_mesh(
         reticle,
         // Off unless the host's `decorate` turns it on.
         defocus: 0.0,
+        focus: 0.0,
         positions,
         normals,
         uvs,
